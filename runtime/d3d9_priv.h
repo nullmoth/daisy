@@ -27,12 +27,15 @@ struct res {
     uint32_t *sub_obj;
     uint8_t **shadow; uint32_t *pitch, *slice;
     uint8_t gpu_dirty;
+    uint8_t dead;                      /* released by the program, waiting to be freed (d3d9_device.m free_pending) */
     res *parent; uint32_t level, face;
     uint32_t size, fvf; backing *bk; uint32_t locked_off;
+    int32_t lk_rect[4]; uint32_t lk_sub; uint8_t lk_part;   /* the rectangle the open LockRect named, if it named one */
     uint32_t *elems; uint32_t nelem; uint32_t decl_id;
     uint32_t *code; uint32_t ncode; shader_info_t info; uint32_t sh_id;
     uint32_t qtype; uint64_t qsubmit; uint32_t qissued;
     void *sb;
+    uint64_t use_seq;                  /* the command buffer (device submit id) that last used it on the GPU */
 };
 static inline res *R(uint32_t obj) { if (!obj) return 0; uint64_t p; memcpy(&p, (uint32_t *)P(obj) + CO_RES, 8); return (res *)(uintptr_t)p; }
 
@@ -73,10 +76,16 @@ static inline void pp_out(uint32_t *d, const uint32_t *s, gp hwnd) {
     memcpy(d, s, 56); (void)hwnd;
 #endif
 }
+/* what the open render encoder was last given, so a draw sends only what changed (reset with each new encoder) */
+typedef struct {
+    void *pipe, *dss, *vb[16], *vtex[4], *vsmp[4], *ftex[16], *fsmp[16];
+    uint32_t vboff[16], stref, cull, fill, clip, vp_set, sc_set, def_set, cgen_v, cgen_f, vn, fn, vkind, fkind;
+    float bc[4], bias[2]; MTLViewport vp; MTLScissorRect sc; uint8_t drv[1024], ffc[1024]; uint32_t drv_n, ffc_set;
+} enc_cache;
 typedef struct {
     uint32_t obj;
     id<MTLDevice> dev; id<MTLCommandQueue> q; CAMetalLayer *layer;
-    id<MTLCommandBuffer> cmd; id<MTLRenderCommandEncoder> enc;
+    id<MTLCommandBuffer> cmd; id<MTLRenderCommandEncoder> enc; id<MTLBlitCommandEncoder> blit;
     uint64_t submit; _Atomic uint64_t done; dispatch_semaphore_t inflight;
     dstate s; sblock *rec;
     uint32_t pp[14]; gp hwnd;
@@ -89,13 +98,22 @@ typedef struct {
     backing *free_bk;
     uint32_t swap;
     uint64_t draws;
+    /* texture uploads for textures the open command buffer has not used yet: a command buffer of their own, committed
+       just before it, so an upload between two draws does not end the render pass (see upload_sub_rect) */
+    id<MTLCommandBuffer> upcmd; id<MTLBlitCommandEncoder> upblit;
+    uint64_t n_pass, n_break, n_preup, n_wait, n_pipe, n_warm_hit; double t_wait, t_sem, t_pipe, t_up, t_draw;
+    uint32_t cgen;                            /* bumped whenever shader constants may change */
+    enc_cache ec;        /* render passes, passes ended by an upload, uploads moved ahead (stats) */
 } device;
+static inline void gpu_use(device *d, res *t) { if (t) t->use_seq = d->submit; }
 extern device *g_dev;
 
 void cmd_begin(device *d);
 void enc_end(device *d);
+uint32_t ring_alloc(device *d, uint32_t size, uint32_t align, void **ptr, id<MTLBuffer> *buf);
 void cmd_commit(device *d, int wait);
 void begin_pass(device *d);
+void d3d_warm_pipelines(device *d);
 res *res_new(int kind);
 float f_of(uint32_t u);
 uint32_t u_of(float f);

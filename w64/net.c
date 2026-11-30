@@ -95,7 +95,8 @@ WS(inet_ntoa, char *, uint32_t a) { struct in_addr i = {a}; return inet_ntoa(i);
 WS(inet_pton, int, int f, const char *s, void *o) { return inet_pton(f == 23 ? AF_INET6 : f, s, o); }
 WS(inet_ntop, const char *, int f, const void *a, char *o, uint64_t n) { return inet_ntop(f == 23 ? AF_INET6 : f, a, o, (socklen_t)n); }
 /* the fixed name GetComputerName gives, never the Mac's own: games log it and send it to servers */
-WS(gethostname, int, char *o, int n) { if (!o || n < 4) { g_e = 10014; return -1; } strcpy(o, "MAC"); return 0; }
+#include "../runtime/machine_id.h"
+WS(gethostname, int, char *o, int n) { char m[16]; pe2_machine_name(m, sizeof m); if (!o || n <= (int)strlen(m)) { g_e = 10014; return -1; } strcpy(o, m); return 0; }
 typedef struct { char *name, **al; int16_t ty, len; char **ad; } whost;
 static whost *hst(struct hostent *h) { static __thread whost w; if (!h) { g_e = 11001; return 0; } w.name = h->h_name; w.al = h->h_aliases; w.ty = h->h_addrtype == AF_INET6 ? 23 : h->h_addrtype; w.len = h->h_length; w.ad = h->h_addr_list; return &w; }
 WS(gethostbyname, whost *, const char *n) { if (w64_offline && n && strcmp(n, "localhost")) { g_e = 11001; return 0; } return hst(gethostbyname(n)); }

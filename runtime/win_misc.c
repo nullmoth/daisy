@@ -206,18 +206,19 @@ NATIVE(advapi32, RegFlushKey, 1) { pthread_mutex_lock(&g_rl); reg_load(); reg_sa
 NATIVE(advapi32, GetUserNameA, 2) { strcpy(P(a[0]), "Player"); *(uint32_t *)P(a[1]) = 7; return 1; }
 
 /* ---------------- sockets ---------------- */
-static void wsa_err(void) {
-    uint32_t e;
-    switch (errno) {
-    case EWOULDBLOCK: e = 10035; break; case EINPROGRESS: e = 10036; break; case EALREADY: e = 10037; break;
-    case ENOTSOCK: e = 10038; break; case EMSGSIZE: e = 10040; break; case EADDRINUSE: e = 10048; break;
-    case EADDRNOTAVAIL: e = 10049; break; case ENETUNREACH: e = 10051; break; case ECONNABORTED: e = 10053; break;
-    case ECONNRESET: e = 10054; break; case ENOBUFS: e = 10055; break; case EISCONN: e = 10056; break;
-    case ENOTCONN: e = 10057; break; case ETIMEDOUT: e = 10060; break; case ECONNREFUSED: e = 10061; break;
-    case EHOSTUNREACH: e = 10065; break; case EBADF: e = 10009; break; default: e = 10022;
-    }
-    set_last_error(e);
+/* errno -> Winsock error, as w64/net.c. A non-blocking connect that has started is WSAEWOULDBLOCK on Windows (10035),
+   not WSAEINPROGRESS (10036, a blocking call already running): a program checks for 10035 and took 10036 as failure */
+static uint32_t wsa_code(int e) {
+    static const int t[][2] = {{EWOULDBLOCK, 10035}, {EINPROGRESS, 10035}, {EINTR, 10004}, {EBADF, 10038}, {EACCES, 10013},
+        {EFAULT, 10014}, {EINVAL, 10022}, {EMFILE, 10024}, {EALREADY, 10037}, {ENOTSOCK, 10038}, {EDESTADDRREQ, 10039},
+        {EMSGSIZE, 10040}, {EPROTOTYPE, 10041}, {ENOPROTOOPT, 10042}, {EPROTONOSUPPORT, 10043}, {EOPNOTSUPP, 10045},
+        {EAFNOSUPPORT, 10047}, {EADDRINUSE, 10048}, {EADDRNOTAVAIL, 10049}, {ENETDOWN, 10050}, {ENETUNREACH, 10051},
+        {ECONNABORTED, 10053}, {ECONNRESET, 10054}, {EPIPE, 10054}, {ENOBUFS, 10055}, {EISCONN, 10056}, {ENOTCONN, 10057},
+        {ETIMEDOUT, 10060}, {ECONNREFUSED, 10061}, {EHOSTDOWN, 10064}, {EHOSTUNREACH, 10065}};
+    for (unsigned i = 0; i < sizeof t / sizeof *t; i++) if (t[i][0] == e) return t[i][1];
+    return 10022;
 }
+static void wsa_err(void) { set_last_error(wsa_code(errno)); }
 static void dump_pkt(const char *what, uint32_t fd, const uint8_t *b, int n);
 /* Windows sockaddr starts with u16 family; BSD has u8 len, u8 family */
 static socklen_t sa_in(uint32_t p, uint32_t len, struct sockaddr_storage *o) {
@@ -277,16 +278,40 @@ static void dump_pkt(const char *what, uint32_t fd, const uint8_t *b, int n) {
     for (int i = 0; i < k; i++) asc[i] = b[i] >= 32 && b[i] < 127 ? b[i] : '.'; asc[k] = 0;
     fprintf(stderr, "sock: %s fd %u %d bytes %s |%s|\n", what, fd, n, hex, asc);
 }
-BOTH(20, sendto, 6, { dump_pkt("send", a[0], P(a[1]), a[2]); struct sockaddr_storage s; socklen_t l = sa_in(a[4], a[5], &s); ssize_t r = sendto(a[0], P(a[1]), a[2], a[3], a[4] ? (struct sockaddr *)&s : 0, a[4] ? l : 0); if (r < 0) { wsa_err(); return 0xffffffff; } return r; })
+BOTH(20, sendto, 6, { dump_pkt("send", a[0], P(a[1]), a[2]); struct sockaddr_storage s; socklen_t l = sa_in(a[4], a[5], &s); ssize_t r = sendto(a[0], P(a[1]), a[2], a[3], a[4] ? (struct sockaddr *)&s : 0, a[4] ? l : 0); if (r < 0) { if (getenv("PE2_TRACE_SOCK")) fprintf(stderr, "sock: sendto failed: %s\n", strerror(errno)); wsa_err(); return 0xffffffff; } return r; })
 BOTH(22, shutdown, 2, { return shutdown(a[0], a[1]) ? (wsa_err(), 0xffffffff) : 0; })
+/* Windows option values: an int, or a one-byte BOOL; send/receive timeouts are milliseconds (a timeval here); options
+   only Windows has are accepted and ignored (SO_EXCLUSIVEADDRUSE, SO_DONTLINGER, SO_CONDITIONAL_ACCEPT, the
+   SO_UPDATE_* and SO_*_CONTEXT ones); TCP_MAXSEG/KEEPCNT/KEEPINTVL have other numbers here. As in w64/net.c. */
 BOTH(21, setsockopt, 5, {
-    int lvl = a[1], opt = a[2];
-    if (lvl == 0xffff && opt == 0x80) { uint16_t *w = P(a[3]); struct linger lg = {w[0], w[1]}; setsockopt(a[0], SOL_SOCKET, SO_LINGER, &lg, sizeof lg); return 0; }
-    if (lvl == 0xffff && opt == 0xfffffffb) return 0;    /* SO_DONTLINGER */
-    if (setsockopt(a[0], lvl, opt, P(a[3]), a[4])) { if (errno == ENOPROTOOPT || errno == EINVAL) return 0; wsa_err(); return 0xffffffff; }
+    int lvl = a[1], opt = a[2], n = a[4], x = 0; const void *v = a[3] ? P(a[3]) : 0;
+    if (v && n >= 4) memcpy(&x, v, 4); else if (v && n) x = *(const uint8_t *)v;
+    int r;
+    if (lvl == 0xffff) {
+        if (opt == 0x80) { const uint16_t *w = v; struct linger lg = {w ? w[0] : 0, w ? w[1] : 0}; setsockopt(a[0], SOL_SOCKET, SO_LINGER, &lg, sizeof lg); return 0; }
+        if (opt == 0x1005 || opt == 0x1006) { struct timeval t = {x / 1000, x % 1000 * 1000}; r = setsockopt(a[0], SOL_SOCKET, opt, &t, sizeof t); }
+        else if (opt == ~4 || opt == ~0x80 || opt == 0x3002 || opt == 0x3005 || opt == 0x3006 || opt == 0x700b || opt == 0x7010) return 0;
+        else r = setsockopt(a[0], SOL_SOCKET, opt, &x, 4);
+    } else if (lvl == 6) { if (opt == 3) opt = 0x10; else if (opt == 17) opt = 0x101; else if (opt == 16) opt = 0x102; r = setsockopt(a[0], 6, opt, &x, 4); }
+    else r = setsockopt(a[0], lvl, opt, v, n);
+    if (r) { if (errno == ENOPROTOOPT || errno == EINVAL) return 0; wsa_err(); return 0xffffffff; }
     return 0;
 })
-BOTH(7, getsockopt, 5, { socklen_t l = *(uint32_t *)P(a[4]); if (getsockopt(a[0], a[1], a[2], P(a[3]), &l)) { wsa_err(); return 0xffffffff; } *(uint32_t *)P(a[4]) = l; return 0; })
+BOTH(7, getsockopt, 5, {
+    uint32_t *n = P(a[4]); uint8_t *v = P(a[3]); int lvl = a[1], opt = a[2];
+    if (lvl == 0xffff && (opt == 0x1005 || opt == 0x1006)) {
+        struct timeval t = {0}; socklen_t k = sizeof t; if (getsockopt(a[0], SOL_SOCKET, opt, &t, &k)) { wsa_err(); return 0xffffffff; }
+        uint32_t ms = (uint32_t)(t.tv_sec * 1000 + t.tv_usec / 1000); memcpy(v, &ms, 4); *n = 4; return 0;
+    }
+    if (lvl == 6) { if (opt == 3) opt = 0x10; else if (opt == 17) opt = 0x101; else if (opt == 16) opt = 0x102; }
+    if (lvl == 0xffff && opt == 0x80) { struct linger lg; socklen_t k = sizeof lg; if (getsockopt(a[0], SOL_SOCKET, SO_LINGER, &lg, &k)) { wsa_err(); return 0xffffffff; }
+        uint16_t w[2] = {(uint16_t)lg.l_onoff, (uint16_t)lg.l_linger}; memcpy(v, w, *n < 4 ? *n : 4); *n = 4; return 0; }
+    int x = 0; socklen_t k = 4;
+    if (getsockopt(a[0], lvl, opt, &x, &k)) { wsa_err(); return 0xffffffff; }
+    if (lvl == 0xffff && opt == 0x1007 && x) x = (int)wsa_code(x);      /* SO_ERROR: a Winsock code, as WSAGetLastError */
+    if (*n >= 4) { memcpy(v, &x, 4); *n = 4; } else if (*n) { *v = (uint8_t)x; *n = 1; }
+    return 0;
+})
 BOTH2(10, 12, ioctlsocket, 3, {
     if (a[1] == 0x8004667e) { int fl = fcntl(a[0], F_GETFL); fcntl(a[0], F_SETFL, *(uint32_t *)P(a[2]) ? fl | O_NONBLOCK : fl & ~O_NONBLOCK); return 0; }
     if (a[1] == 0x4004667f) { int n = 0; ioctl(a[0], FIONREAD, &n); *(uint32_t *)P(a[2]) = n; return 0; }
@@ -322,17 +347,22 @@ static __thread uint32_t *t_hostent;
 #include <ifaddrs.h>
 #include <net/if.h>
 /* the name gethostname reports, and whether `name` means this machine (Windows always resolves its own name) */
-/* a program sees the same fixed name GetComputerName gives, never the Mac's own: games log it and send it to servers */
-static void local_name(char *o, size_t cap) { snprintf(o, cap, "MAC"); }
-static int is_local(const char *name) { char h[256]; gethostname(h, sizeof h); char *d = strchr(h, '.'); if (d) *d = 0; return !strcasecmp(name, "MAC") || !strcasecmp(name, h) || !strcasecmp(name, "localhost"); }
+/* a program sees the name GetComputerName gives, never the Mac's own: games log it and send it to servers. It is this
+   Mac's anonymous name (machine_id.h), so players on a LAN are not all called "MAC" */
+#include "machine_id.h"
+static void local_name(char *o, size_t cap) { pe2_machine_name(o, cap); }
+static int is_local(const char *name) { char h[256]; gethostname(h, sizeof h); char *d = strchr(h, '.'); if (d) *d = 0; char m[16]; pe2_machine_name(m, sizeof m); return !strcasecmp(name, m) || !strcasecmp(name, "MAC") || !strcasecmp(name, h) || !strcasecmp(name, "localhost"); }
 static int local_addrs(uint32_t *out, int cap) {
     struct ifaddrs *ifs, *i; int n = 0;
     if (getifaddrs(&ifs)) return 0;
-    for (i = ifs; i && n < cap; i = i->ifa_next)       /* real interfaces first, loopback last */
-        if (i->ifa_addr && i->ifa_addr->sa_family == AF_INET && (i->ifa_flags & IFF_UP) && !(i->ifa_flags & IFF_LOOPBACK))
+    /* the machine's own addresses, as Windows resolves its own name: the real interfaces, and loopback only when there is
+       none. Listed with them, 127.0.0.1 could be the one a game picks for LAN play (C&C 3 sorts the list and takes the
+       first), and the game then announced itself on loopback only: no other machine saw it */
+    for (i = ifs; i && n < cap; i = i->ifa_next)
+        if (i->ifa_addr && i->ifa_addr->sa_family == AF_INET && (i->ifa_flags & IFF_UP) && (i->ifa_flags & IFF_RUNNING) && !(i->ifa_flags & IFF_LOOPBACK))
             out[n++] = ((struct sockaddr_in *)i->ifa_addr)->sin_addr.s_addr;
     freeifaddrs(ifs);
-    if (n < cap) out[n++] = htonl(INADDR_LOOPBACK);
+    if (!n) out[n++] = htonl(INADDR_LOOPBACK);
     return n;
 }
 static uint64_t hostent_for(const char *name, uint32_t addr) {
@@ -388,6 +418,8 @@ NATIVE(shell32, SHGetSpecialFolderPathA, 4) { const char *p = csidl_path(a[2]); 
 NATIVE(shell32, SHFileOperationW, 1) { return 0; }
 NATIVE(shell32, ShellExecuteExA, 1) { set_last_error(2); return 0; }
 NATIVE(shell32, ShellExecuteA, 6) { return 2; }
+NATIVE(shell32, ShellExecuteW, 6) { return 2; }   /* SE_ERR_FNF: no other program is opened */
+NATIVE(shell32, SHGetSpecialFolderPathW, 4) { const char *p = csidl_path(a[2]); mkdirs_host(p); u2w(p, P(a[1]), 260); return 1; }
 NATIVE(dbghelp, MiniDumpWriteDump, 7) { return 0; }
 NATIVE(psapi, GetModuleInformation, 4) { memset(P(a[2]), 0, a[3]); return 0; }
 NATIVE(psapi, GetProcessMemoryInfo, 3) { memset(P(a[1]), 0, a[2]); return 1; }
@@ -402,4 +434,4 @@ NATIVE(psapi, GetPerformanceInfo, 2) {
     return 1;
 }
 NATIVE(psapi, GetModuleBaseNameA, 4) { const char *n = pe2_module_name(a[1] ? a[1] : 0x400000); if (!n) n = pe2_program_exe; snprintf(P(a[2]), a[3], "%s", n); return strlen(P(a[2])); }
-NATIVE(psapi, GetModuleFileNameExA, 4) { snprintf(P(a[2]), a[3], "%s\\%s", pe2_gamedir_win, pe2_program_exe); return strlen(P(a[2])); }
+NATIVE(psapi, GetModuleFileNameExA, 4) { snprintf(P(a[2]), a[3], "%s", pe2_program_path_win()); return strlen(P(a[2])); }

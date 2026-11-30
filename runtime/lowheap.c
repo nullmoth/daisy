@@ -1,3 +1,4 @@
+#include <string.h>
 /* Memory below 4 GB for everything game code can see: a page allocator over one reserved region, and a
    size-class allocator on top for HeapAlloc/malloc-style requests. */
 #include "pe2.h"
@@ -66,6 +67,8 @@ static void reserve_region(void) {
 
 /* sizes come from game code: anything that would wrap the 32-bit rounding below is refused */
 #define MAX_ALLOC 0x7fff0000u
+static volatile uint64_t g_pages_used;   /* bytes of the low heap handed out (pages_alloc minus pages_free) */
+uint64_t pe2_low_used(void) { return g_pages_used; }
 static uint32_t pages_alloc_locked(uint32_t size) {
     if (!g_free) reserve_region();
     if (size == 0 || size > MAX_ALLOC) return 0;
@@ -75,6 +78,7 @@ static uint32_t pages_alloc_locked(uint32_t size) {
             uint32_t a = g_free[i].start;
             g_free[i].start += size; g_free[i].len -= size;
             if (!g_free[i].len) { memmove(g_free + i, g_free + i + 1, (g_nfree - i - 1) * sizeof(range)); g_nfree--; }
+            g_pages_used += size;
             return a;
         }
     return 0;
@@ -87,12 +91,24 @@ uint32_t pages_alloc(uint32_t size) {
     return a;   /* fresh from the reservation or zeroed on free, so always zero */
 }
 
+/* zero [addr, addr + size) by remapping. Only whole 16 KB pages are remapped (the hardware page on Apple silicon); the
+   4 KB ends are cleared in place. A program under Rosetta sees 4 KB pages, and a hardware page remapped in 4 KB pieces
+   is no longer memory Metal can use without copying: Direct3D buffers placed there later got no Metal buffer
+   (newBufferWithBytesNoCopy returned nil) and their draws were dropped */
+void pages_zero(uint32_t addr, uint32_t size) {
+    uint32_t lo = (addr + 0x3fff) & ~0x3fffu, hi = (addr + size) & ~0x3fffu;
+    if (hi > lo) {
+        memset(P(addr), 0, lo - addr); memset(P(hi), 0, addr + size - hi);
+        mmap(P(lo), hi - lo, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_ANON | MAP_PRIVATE, -1, 0);
+    } else memset(P(addr), 0, size);
+}
+
 void pages_free(uint32_t addr, uint32_t size) {
     if (!size || size > MAX_ALLOC || addr < PE2_HEAP_LO || addr + size > PE2_HEAP_HI || addr + size < addr) return;
     size = (size + 0xfff) & ~0xfffu;
-    /* zero by remapping, so the next pages_alloc hands out zeroed memory */
-    mmap(P(addr), size, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_ANON | MAP_PRIVATE, -1, 0);
+    pages_zero(addr, size);   /* so the next pages_alloc hands out zeroed memory */
     pthread_mutex_lock(&g_lock);
+    g_pages_used -= size;
     uint32_t i = 0;
     while (i < g_nfree && g_free[i].start < addr) i++;
     if (g_nfree + 1 > g_capfree) { g_capfree *= 2; g_free = realloc(g_free, sizeof(range) * g_capfree); }
@@ -136,7 +152,7 @@ void *lo_alloc(uint32_t size, int zero) {
     if (c == LARGE) {
         uint32_t a = pages_alloc_locked(need);
         pthread_mutex_unlock(&g_lock);
-        if (!a) return 0;
+        if (!a) { static int said; if (said++ < 5) fprintf(stderr, "pe2: low memory (below 4 GB) exhausted: %u bytes not available\n", size); return 0; }
         blk = P(a);
         ((uint32_t *)blk)[0] = size; ((uint32_t *)blk)[1] = LARGE;
         return blk + 16;                         /* fresh pages are zero */
