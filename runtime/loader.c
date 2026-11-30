@@ -48,6 +48,7 @@ static uint16_t rd16(const void *p) { uint16_t v; memcpy(&v, p, 2); return v; }
 static void fatal(const char *fmt, const char *a) { fprintf(stderr, "pe2: "); fprintf(stderr, fmt, a); fputc('\n', stderr); exit(70); }
 
 static int g_tracenat = -1;
+volatile int pe2_trace_burst;
 uint64_t pe2_dispatch(uint32_t idx, uint32_t *args) {
     /* PE2_TRACE_NAT=name1,name2: log only natives whose name contains one of them (a full trace of a running
        game writes gigabytes in minutes) */
@@ -55,6 +56,11 @@ uint64_t pe2_dispatch(uint32_t idx, uint32_t *args) {
     if (g_tracenat < 0) {
         const char *e = getenv("PE2_TRACE_NAT"); g_tracenat = e != 0;
         while (e && *e && nf < 16) { const char *c = strchr(e, ','); size_t n = c ? (size_t)(c - e) : strlen(e); snprintf(filt[nf++], 48, "%.*s", (int)n, e); e = c ? c + 1 : 0; }
+    }
+    if (pe2_trace_burst > 0) {   /* a burst of calls after an event (PE2_TRACE_BURST=n: n calls after each Direct3D Reset) */
+        pe2_trace_burst--; uint64_t r = g_nat[idx].fn(args);
+        fprintf(stderr, "[burst %u] %s(%#x, %#x, %#x, %#x) = %#llx\n", *teb32(TEB_TID), g_nat[idx].name, args[0], args[1], args[2], args[3], r);
+        return r;
     }
     if (!g_tracenat) return g_nat[idx].fn(args);
     /* PE2_TRACE_FRAMES=from,to: trace only while the client is between those frames ("*" = every native) */
@@ -152,6 +158,24 @@ const char *pe2_module_name(uint32_t h) {
     return 0;
 }
 
+/* Accelerated exports. Some library functions a game ships are hot paths that, rewritten, run far slower than on Windows
+   (D3DX converts pixels one at a time with x87 arithmetic, which Rosetta emulates slowly). The runtime may implement
+   such a function natively for the common cases, registered under the library's family name (d3dx9.dll for every
+   d3dx9_NN.dll). The export then binds to the native, which calls the library's own code, kept here, for the rest. */
+static struct { char name[48]; uint32_t orig; } g_accel[32]; static int g_naccel;
+static uint32_t accel_for(uint32_t base, const char *name, uint32_t orig) {
+    module *m = mod_by_base(base); if (!m || strncasecmp(m->name, "d3dx9_", 6)) return 0;
+    uint32_t a = native_lookup("d3dx9.dll", name, 0); if (!a) return 0;
+    int i = 0; while (i < g_naccel && strcmp(g_accel[i].name, name)) i++;
+    if (i == g_naccel && g_naccel < 32) { snprintf(g_accel[i].name, sizeof g_accel[i].name, "%s", name); g_naccel++; }
+    if (i < 32) g_accel[i].orig = orig;
+    return a;
+}
+uint32_t pe2_accel_orig(const char *name) {
+    for (int i = 0; i < g_naccel; i++) if (!strcmp(g_accel[i].name, name)) return g_accel[i].orig;
+    return 0;
+}
+
 static uint32_t export_of(uint32_t base, const char *name, uint32_t ordinal) {
     uint8_t *img = P(base);
     uint32_t pe = rd32(img + 0x3c), ed = rd32(img + pe + 24 + 96), esz = rd32(img + pe + 24 + 100);
@@ -171,6 +195,7 @@ static uint32_t export_of(uint32_t base, const char *name, uint32_t ordinal) {
         return h ? pe2_get_proc(h, dot + 1, 0) : 0;
     }
     uint32_t c = code_at(base + rva);                      /* a function: its rewritten code; data stays where it is */
+    if (c && name) { uint32_t a = accel_for(base, name, base + rva); if (a) return a; }
     return c ? c : base + rva;
 }
 
@@ -180,9 +205,16 @@ uint32_t pe2_get_proc(uint32_t h, const char *name, uint32_t ordinal) {
     return dll ? native_lookup(dll, name, ordinal) : 0;
 }
 
+/* The system msvcrt.dll is served by a versioned C runtime rewritten with the program, which exports the same names:
+   the game's own msvcr71.dll, or the msvcr80/msvcr90 DAISY carries for a game that relied on the system's copy. */
+static const char *crt_for_msvcrt(void) {
+    static const char *const v[] = {"msvcr71.dll", "msvcr80.dll", "msvcr90.dll"};
+    for (int i = 0; i < 3; i++)
+        for (const pe2_modreg *r = pe2_modules; r->name; r++) if (!strcasecmp(r->name, v[i])) return v[i];
+    return "msvcr71.dll";
+}
 static const pe2_modreg *find_reg(const char *name) {
-    /* the system msvcrt.dll is served by the game's own (rewritten) msvcr71.dll, which exports the same names */
-    if (!strcasecmp(name, "msvcrt.dll")) name = "msvcr71.dll";
+    if (!strcasecmp(name, "msvcrt.dll")) name = crt_for_msvcrt();
     for (const pe2_modreg *r = pe2_modules; r->name; r++) if (!strcasecmp(r->name, name)) return r;
     return 0;
 }
@@ -218,7 +250,7 @@ static void dll_attach(module *m);
 uint32_t pe2_load_library(const char *name) {
     char tmp[80]; snprintf(tmp, sizeof tmp, "%s", base_name(name));
     if (!strchr(tmp, '.')) strlcat(tmp, ".dll", sizeof tmp);
-    if (!strcasecmp(tmp, "msvcrt.dll")) snprintf(tmp, sizeof tmp, "msvcr71.dll");
+    if (!strcasecmp(tmp, "msvcrt.dll")) snprintf(tmp, sizeof tmp, "%s", crt_for_msvcrt());
     uint32_t h = pe2_module_by_name(tmp);
     module *m = h ? mod_by_base(h) : 0;
     if (m) {
@@ -244,11 +276,21 @@ static char *read_file(const char *path, long *n) {
     return b;
 }
 
+const char *pe2_program_path_win(void) {
+    static char w[400];
+    if (!w[0]) snprintf(w, sizeof w, "%s\\%s%s%s", pe2_gamedir_win, pe2_program_dir, pe2_program_dir[0] ? "\\" : "", pe2_program_exe);
+    return w;
+}
 static uint32_t load_module(const char *name) {
     pthread_mutex_lock(&g_ldr);
     const pe2_modreg *r = find_reg(name);
     if (!r) fatal("no rewritten module %s", name);
     char path[1024]; snprintf(path, sizeof path, "%s/%s", g_gamedir_host, r->name);
+    if (r == pe2_modules && pe2_program_dir[0]) {     /* the program kept in a sub-folder by its launcher's game */
+        char sub[400]; snprintf(sub, sizeof sub, "%s", pe2_program_dir);
+        for (char *c = sub; *c; c++) if (*c == '\\') *c = '/';
+        snprintf(path, sizeof path, "%s/%s/%s", g_gamedir_host, sub, r->name);
+    }
     long n; uint8_t *b = (uint8_t *)read_file(path, &n);
     if (!b) fatal("cannot read %s", path);
     uint32_t pe = rd32(b + 0x3c), opt = pe + 24;
@@ -290,7 +332,7 @@ static uint32_t load_module(const char *name) {
         const char *dll = (char *)img + rd32(img + d + 12);
         uint32_t oft = rd32(img + d), ft = rd32(img + d + 16);
         uint32_t h = find_reg(dll) ? pe2_load_library(dll) : 0;
-        if (!strcasecmp(dll, "msvcrt.dll") && !h) h = pe2_load_library("msvcr71.dll");
+        if (!strcasecmp(dll, "msvcrt.dll") && !h) h = pe2_load_library(crt_for_msvcrt());
         if (h) { module *dm = mod_by_base(h); if (dm) dm->refs += 1000000; }   /* static imports are never unloaded */
         for (uint32_t k = 0;; k++) {
             uint32_t e = rd32(img + (oft ? oft : ft) + 4 * k);
@@ -466,6 +508,13 @@ static void crash(int sig, siginfo_t *si, void *uc_) {
     if (s->__rsp < 0x100000000ull) {
         uint32_t *st = P(s->__rsp);
         fprintf(stderr, "pe2: stack %08x %08x %08x %08x %08x %08x\n", st[0], st[1], st[2], st[3], st[4], st[5]);
+        /* the game's own call chain: return addresses into rewritten code found on its stack, nearest first (the
+           frames above only follow native frame pointers, which rewritten code does not keep) */
+        for (int i = 0, k = 0; i < 512 && k < 12; i++) {
+            uint64_t v = st[i]; Dl_info di;
+            if (v < g_text_lo || v >= g_text_hi || !dladdr((void *)(uintptr_t)v, &di) || !di.dli_sname || strncmp(di.dli_sname, "m_", 2)) continue;
+            fprintf(stderr, "pe2:   called from %s + %#llx (stack +%#x)\n", di.dli_sname, (unsigned long long)(v - (uint64_t)(uintptr_t)di.dli_saddr), 4 * i); k++;
+        }
         /* strings referenced from the frame: usually the message an assertion or logger was about to print */
         uint32_t lo = (uint32_t)s->__rsp, hi = (uint32_t)s->__rbp + 64 > lo + 1024 ? lo + 1024 : (uint32_t)s->__rbp + 64;
         for (uint32_t p = lo; p + 4 <= hi; p += 4) {

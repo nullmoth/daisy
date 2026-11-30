@@ -692,18 +692,54 @@ CAMetalLayer *pe2_window_layer(uint32_t h) {
     return ly;
 }
 void pe2_window_size(uint32_t h, int *cw, int *ch) { *cw = 800; *ch = 600; if (h && w64_view(P(h))) w64_client_size(P(h), cw, ch); if (*cw <= 0) *cw = 800; if (*ch <= 0) *ch = 600; }
-void pe2_set_mode(uint32_t h, int mw, int mh) { (void)h; (void)mw; (void)mh; }
+void w64_fullscreen(void *p, int mw, int mh);
+void pe2_set_mode(uint32_t h, int mw, int mh) { if (h) w64_fullscreen(P(h), mw, mh); }   /* exclusive fullscreen; 0 x 0: windowed again */
 void pe2_pump_events(void) {}
 void pe2_autoclick_frame(uint64_t f) { (void)f; }
 int pe2_autoclick_pos(int32_t *x, int32_t *y) { (void)x; (void)y; return 0; }
-void pe2_dik_event(uint8_t scan, int down) { (void)scan; (void)down; }
-int pe2_dik_pop(uint8_t *scan, int *down, uint32_t *time, uint32_t *seq) { (void)scan; (void)down; (void)time; (void)seq; return 0; }
 void pe2_set_mouse_capture(int on) { (void)on; }
-/* DirectInput state the classic runtime keeps (its keyboard and mouse come from the window layer there); here
-   DirectInput reads no keys or motion */
+/* a program's cursor files (.cur, .ico, animated .ani): the window layer makes Mac cursors of them (w64/menu.h) */
+void *w64_cursor_file(const uint8_t *d, uint32_t n);
+static uint32_t cursor_from_file(const char *win) {
+    char *h = win2host(win); FILE *f = fopen(h, "rb");
+    if (!f) { if (getenv("W64_TRACE")) fprintf(stderr, "w64: LoadCursorFromFile %s: not found\n", win); free(h); set_last_error(2); return 0; }
+    free(h); fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+    uint8_t *d = malloc(n > 0 ? n : 1); size_t got = n > 0 ? fread(d, 1, n, f) : 0; fclose(f);
+    void *c = got ? w64_cursor_file(d, (uint32_t)got) : 0; free(d);
+    if (!c) { if (getenv("W64_TRACE")) fprintf(stderr, "w64: LoadCursorFromFile %s: not a cursor\n", win); set_last_error(13); return 0; }
+    return A32(c);
+}
+NATIVE(user32, LoadCursorFromFileA, 1) { return cursor_from_file(P(a[0])); }
+NATIVE(user32, LoadCursorFromFileW, 1) { char *u = w2u(P(a[0])); uint32_t c = cursor_from_file(u); free(u); return c; }
+/* DirectInput state (client_misc.c reads it), fed by the window layer's event loop through pe2_w64_key/mouse/button
+   (weak no-ops in w64/user32.m): keys as scancodes in order, mouse motion as accumulated counts, buttons with presses
+   shorter than one read kept */
 uint8_t pe2_dik[256], pe2_vk[256], pe2_mouse_btn[8], pe2_mouse_press[8];
 int32_t pe2_mouse_dx, pe2_mouse_dy, pe2_mouse_dz;
 int pe2_mouse_captured;
+typedef struct { uint8_t scan, down; uint32_t time, seq; } dikev;
+static dikev g_dq[256]; static int g_dqh, g_dqt; static uint32_t g_dqseq; static pthread_mutex_t g_dqm = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t dq_ms(void) { return (uint32_t)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000); }
+void pe2_dik_event(uint8_t scan, int down) {
+    pthread_mutex_lock(&g_dqm);
+    if ((g_dqt + 1) % 256 == g_dqh) g_dqh = (g_dqh + 1) % 256;      /* full: the oldest goes */
+    g_dq[g_dqt] = (dikev){scan, (uint8_t)down, dq_ms(), g_dqseq++}; g_dqt = (g_dqt + 1) % 256;
+    pthread_mutex_unlock(&g_dqm);
+}
+int pe2_dik_pop(uint8_t *scan, int *down, uint32_t *time, uint32_t *seq) {
+    pthread_mutex_lock(&g_dqm); int r = g_dqh != g_dqt;
+    if (r) { dikev e = g_dq[g_dqh]; g_dqh = (g_dqh + 1) % 256; *scan = e.scan; *down = e.down; *time = e.time; *seq = e.seq; }
+    pthread_mutex_unlock(&g_dqm); return r;
+}
+void pe2_w64_key(uint32_t sc, int down) {             /* sc: the set-1 scancode, 0x1xx extended; DIK_ is 0x80 | xx then */
+    uint8_t dik = (uint8_t)((sc & 0x7f) | (sc & 0x100 ? 0x80 : 0)); if (!dik) return;
+    pe2_dik[dik] = down ? 0x80 : 0; pe2_dik_event(dik, down);
+}
+void pe2_w64_mouse(double dx, double dy, int dz) {
+    static double rx, ry; rx += dx; ry += dy; int32_t ix = (int32_t)rx, iy = (int32_t)ry; rx -= ix; ry -= iy;
+    pe2_mouse_dx += ix; pe2_mouse_dy += iy; pe2_mouse_dz += dz;
+}
+void pe2_w64_button(int b, int down) { if (b < 0 || b > 7) return; pe2_mouse_btn[b] = down ? 0x80 : 0; if (down) pe2_mouse_press[b] = 0x80; }
 
 /* ================= window-interface functions the 64-bit layer does not have ================= */
 #define NFN(ty, var, dll, name) static __typeof__(ty) var; if (!var) var = (__typeof__(ty))nfn(dll, name)
