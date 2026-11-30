@@ -71,6 +71,8 @@ void    *lo_realloc(void *p, uint32_t size, int zero);
 uint32_t lo_size(void *p);
 uint32_t pages_alloc(uint32_t size);             /* page-aligned, zeroed; 0 on failure */
 void     pages_free(uint32_t addr, uint32_t size);
+extern volatile int pe2_trace_burst;   /* natives still to log (loader.c) */
+void     pages_zero(uint32_t addr, uint32_t size);     /* zero in place, keeping 16 KB hardware pages whole */
 void     pe2_claim(uint32_t lo, uint32_t hi);
 char    *lo_strdup(const char *s);
 
@@ -82,6 +84,7 @@ uint32_t pe2_get_proc(uint32_t hmod, const char *name, uint32_t ordinal);
 uint32_t pe2_module_by_name(const char *name);
 const char *pe2_module_name(uint32_t hmod);
 uint64_t pe2_callback(uint32_t orig, const uint32_t *args, uint32_t n);
+uint32_t pe2_accel_orig(const char *name);   /* the library's own code for an accelerated export (loader.c) */
 uint32_t pe2_native_addr(const char *dll, const char *name);
 int      pe2_is_program_code(uint64_t addr);           /* inside a module's rewritten code */
 pe2_fn   pe2_native_fn(const char *dll, const char *name);   /* C entry of a registered native, 0 if none */
@@ -97,6 +100,9 @@ void     pe2_thread_attach(int attach);
 void     pe2_run(const char *exe);
 extern const char *pe2_root;      /* host directory that is drive C: */
 extern const char *pe2_program_exe;  /* the program's exe name (generated) */
+extern const char *pe2_program_dir;  /* its sub-folder of the game folder, "" for none (generated: RetailExe\1.9) */
+extern const char *pe2_program_args[];   /* arguments for an app opened without any, 0-terminated (generated) */
+const char *pe2_program_path_win(void);  /* C:\data[\<dir>]\<exe> */
 extern const char *pe2_gamedir_win;  /* e.g. C:\BF2 */
 
 /* strings & paths */

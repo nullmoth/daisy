@@ -31,7 +31,73 @@ U(LookupIconIdFromDirectoryEx, int, const uint8_t *g, int ic, int x, int y, uint
 W64(shell32, ExtractIconExW, uint32_t, const uint16_t *f, int i, void **l, void **s, uint32_t n) { return 0; }
 /* ---- cursors */
 static void *g_curs = (void *)32512;
-U(SetCursor, void *, void *c) { void *o = g_curs; if (c == o) return o; g_curs = c; uint64_t k = (uint64_t)c; if (!k || k > 0x10000) k = 32512; on_main(^{ NSCursor *q = k == 32513 ? [NSCursor IBeamCursor] : k == 32515 ? [NSCursor crosshairCursor] : k == 32649 ? [NSCursor pointingHandCursor] : k == 32644 ? [NSCursor resizeLeftRightCursor] : k == 32645 ? [NSCursor resizeUpDownCursor] : k == 32648 ? [NSCursor operationNotAllowedCursor] : k == 32646 ? [NSCursor openHandCursor] : [NSCursor arrowCursor]; [q set]; }); return o; }
+/* A program's own cursors, from .cur/.ico files and animated .ani files (LoadCursorFromFile): each frame an NSCursor
+   with the file's hotspot, shown at the size Windows shows it (its pixels as points); an animated one steps through
+   its frames at the file's rate (1/60 s units) on the main thread while it is the cursor. */
+#define CURMAGIC 0x43555231u
+typedef struct { uint32_t magic; int n; uint32_t jif[128]; void *cur[128]; } filecur;
+static filecur *g_anim; static dispatch_source_t g_animt; static int g_animi;
+static void *nscur(gobj *ic, int hx, int hy) {
+    if (!ic || !ic->px || ic->w <= 0 || ic->h <= 0) return 0;
+    int w = ic->w, h = abs(ic->h);
+    NSBitmapImageRep *r = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:0 pixelsWide:w pixelsHigh:h bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:w * 4 bitsPerPixel:32];
+    uint8_t *d = r.bitmapData; for (int i = 0; i < w * h; i++) { uint32_t v = ic->px[i]; d[4*i] = v >> 16; d[4*i+1] = v >> 8; d[4*i+2] = v; d[4*i+3] = v >> 24; }
+    NSImage *im = [[NSImage alloc] initWithSize:NSMakeSize(w, h)]; [im addRepresentation:r];
+    NSCursor *c = [[NSCursor alloc] initWithImage:im hotSpot:NSMakePoint(hx < w ? hx : 0, hy < h ? hy : 0)];
+    return (void *)CFBridgingRetain(c);
+}
+static void *curfile(const uint8_t *d, uint32_t n) {   /* an ICONDIR (.cur, .ico): the largest image up to 64 */
+    if (n < 22 || d[0] || d[1] || (d[2] != 1 && d[2] != 2)) return 0;
+    int cnt = d[4] | d[5] << 8, best = -1, bw = 0;
+    for (int i = 0; i < cnt && 6 + 16 * (i + 1) <= (int)n; i++) { const uint8_t *e = d + 6 + 16 * i; int w = e[0] ? e[0] : 256; if (w <= 64 && w > bw) { bw = w; best = i; } }
+    if (best < 0) best = 0;
+    const uint8_t *e = d + 6 + 16 * best; uint32_t sz, off; memcpy(&sz, e + 8, 4); memcpy(&off, e + 12, 4);
+    if (off >= n || sz > n - off) return 0;
+    gobj *ic = w64_icon(d + off, sz); if (!ic) return 0;
+    int hx = d[2] == 2 ? (e[4] | e[5] << 8) : ic->w / 2, hy = d[2] == 2 ? (e[6] | e[7] << 8) : abs(ic->h) / 2;
+    return nscur(ic, hx, hy);   /* the decoded image stays (a few KB per cursor file, loaded once) */
+}
+void *w64_cursor_file(const uint8_t *d, uint32_t n) {
+    __block filecur *fc = 0;
+    on_main(^{ @autoreleasepool {
+        if (n >= 12 && !memcmp(d, "RIFF", 4) && !memcmp(d + 8, "ACON", 4)) {           /* .ani */
+            void *fr[128]; int nf = 0, ns = 0; uint32_t rate60 = 6, *rate = 0, *seq = 0, nrate = 0, nseq = 0;
+            for (uint32_t o = 12; o + 8 <= n;) {
+                uint32_t sz; memcpy(&sz, d + o + 4, 4); if (sz > n - o - 8) sz = n - o - 8;
+                const uint8_t *c = d + o + 8;
+                if (!memcmp(d + o, "anih", 4) && sz >= 36) { memcpy(&ns, c + 8, 4); memcpy(&rate60, c + 28, 4); }
+                else if (!memcmp(d + o, "rate", 4)) { rate = (uint32_t *)c; nrate = sz / 4; }
+                else if (!memcmp(d + o, "seq ", 4)) { seq = (uint32_t *)c; nseq = sz / 4; }
+                else if (!memcmp(d + o, "LIST", 4) && sz >= 4 && !memcmp(c, "fram", 4))
+                    for (uint32_t q = 4; q + 8 <= sz && nf < 128;) { uint32_t isz; memcpy(&isz, c + q + 4, 4); if (isz > sz - q - 8) isz = sz - q - 8;
+                        if (!memcmp(c + q, "icon", 4)) fr[nf++] = curfile(c + q + 8, isz); q += 8 + isz + (isz & 1); }
+                o += 8 + sz + (sz & 1);
+            }
+            if (!nf) return;
+            if (ns <= 0 || ns > 128) ns = nf;
+            fc = calloc(1, sizeof *fc); fc->magic = CURMAGIC; fc->n = ns;
+            for (int i = 0; i < ns; i++) { uint32_t k = seq && (uint32_t)i < nseq ? seq[i] : (uint32_t)i; if ((int)k >= nf) k = 0;
+                fc->cur[i] = fr[k] ? (void *)CFBridgingRetain((__bridge id)fr[k]) : 0; fc->jif[i] = rate && (uint32_t)i < nrate ? rate[i] : rate60; if (!fc->jif[i]) fc->jif[i] = 6; }
+            for (int i = 0; i < nf; i++) if (fr[i]) CFRelease(fr[i]);
+        } else { void *c = curfile(d, n); if (!c) return; fc = calloc(1, sizeof *fc); fc->magic = CURMAGIC; fc->n = 1; fc->cur[0] = c; fc->jif[0] = 6; }
+    } });
+    return fc;
+}
+static void anim_stop(void) { if (g_animt) { dispatch_source_cancel(g_animt); g_animt = 0; } g_anim = 0; }
+static void anim_step(void) {   /* main thread */
+    filecur *f = g_anim; if (!f) return;
+    g_animi = (g_animi + 1) % f->n; if (f->cur[g_animi]) [(__bridge NSCursor *)f->cur[g_animi] set];
+    dispatch_source_set_timer(g_animt, dispatch_time(DISPATCH_TIME_NOW, (int64_t)f->jif[g_animi] * NSEC_PER_SEC / 60), DISPATCH_TIME_FOREVER, NSEC_PER_MSEC);
+}
+U(SetCursor, void *, void *c) { void *o = g_curs; if (c == o) return o; g_curs = c;
+    filecur *fc = (uint64_t)c > 0x10000 && ((filecur *)c)->magic == CURMAGIC ? c : 0;
+    if (fc) { on_main(^{ anim_stop(); g_animi = 0; if (fc->cur[0]) [(__bridge NSCursor *)fc->cur[0] set];
+        if (fc->n > 1) { g_anim = fc; g_animt = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+            dispatch_source_set_event_handler(g_animt, ^{ anim_step(); });
+            dispatch_source_set_timer(g_animt, dispatch_time(DISPATCH_TIME_NOW, (int64_t)fc->jif[0] * NSEC_PER_SEC / 60), DISPATCH_TIME_FOREVER, NSEC_PER_MSEC);
+            dispatch_resume(g_animt); } }); return o; }
+    on_main(^{ anim_stop(); });
+    uint64_t k = (uint64_t)c; if (!k || k > 0x10000) k = 32512; on_main(^{ NSCursor *q = k == 32513 ? [NSCursor IBeamCursor] : k == 32515 ? [NSCursor crosshairCursor] : k == 32649 ? [NSCursor pointingHandCursor] : k == 32644 ? [NSCursor resizeLeftRightCursor] : k == 32645 ? [NSCursor resizeUpDownCursor] : k == 32648 ? [NSCursor operationNotAllowedCursor] : k == 32646 ? [NSCursor openHandCursor] : [NSCursor arrowCursor]; [q set]; }); return o; }
 U(GetCursor, void *, void) { return g_curs; }
 U(LoadCursorW, void *, void *m, const uint16_t *n) { return !m && (uint64_t)n < 0x10000 ? (void *)n : (void *)32512; }
 U(LoadCursorA, void *, void *m, const char *n) { return !m && (uint64_t)n < 0x10000 ? (void *)n : (void *)32512; }
@@ -185,7 +251,7 @@ W64(comctl32, CreateStatusWindowW, void *, int st, const uint16_t *t, void *h, u
 W64(comctl32, PropertySheetW, int64_t, void *p) { fprintf(stderr, "w64: property sheet not built\n"); return -1; }
 /* ---- the rest of a desktop program's needs */
 U(SendInput, uint32_t, uint32_t n, void *p, int s) { return n; } U(mouse_event, void, uint32_t f, uint32_t x, uint32_t y, uint32_t d, uint64_t e) {} U(keybd_event, void, uint8_t k, uint8_t s, uint32_t f, uint64_t e) {}
-U(GetMessagePos, uint32_t, void) { NSPoint m = [NSEvent mouseLocation]; return ((uint32_t)(uint16_t)(w64_screen().height - m.y)) << 16 | (uint16_t)m.x; }
+U(GetMessagePos, uint32_t, void) { int32_t q[2]; w_user32_GetCursorPos(q); return ((uint32_t)(uint16_t)q[1]) << 16 | (uint16_t)q[0]; }   /* GetCursorPos: in exclusive fullscreen, the mode's coordinates */
 U(CloseWindow, int, void *h) { return w_user32_ShowWindow(h, 6); } U(OpenIcon, int, void *h) { return w_user32_ShowWindow(h, 9); } U(GetShellWindow, void *, void) { return 0; } U(IsMenuChar, int, void) { return 0; } U(DragDetect, int, void *w, uint64_t p) { return 0; } U(GetKeyNameTextW, int, int l, uint16_t *o, int n) { uint32_t sc = l >> 16 & 255; int v = 0; for (int i = 0; i < 128; i++) if ((km[i][1] & 0xff) == sc) v = km[i][0]; if (n > 1 && v > 32 && v < 127) { o[0] = v; o[1] = 0; return 1; } if (n) o[0] = 0; return 0; }
 W64(comdlg32, ChooseColorW, int, uint8_t *p) { __block int ok = 0; __block uint32_t c = I32(p, 24); on_main(^{ NSColorPanel *cp = [NSColorPanel sharedColorPanel]; cp.color = [NSColor colorWithDeviceRed:(c & 255) / 255. green:(c >> 8 & 255) / 255. blue:(c >> 16 & 255) / 255. alpha:1]; NSAlert *al = [NSAlert new]; al.messageText = @"Pick a color"; [al addButtonWithTitle:@"OK"]; [al addButtonWithTitle:@"Cancel"]; NSColorWell *cw = [[NSColorWell alloc] initWithFrame:NSMakeRect(0, 0, 120, 32)]; cw.color = cp.color; al.accessoryView = cw; if ([al runModal] == NSAlertFirstButtonReturn) { NSColor *q = [cw.color colorUsingColorSpace:[NSColorSpace deviceRGBColorSpace]]; c = (uint32_t)lround(q.redComponent * 255) | (uint32_t)lround(q.greenComponent * 255) << 8 | (uint32_t)lround(q.blueComponent * 255) << 16; ok = 1; } [cp orderOut:nil]; }); if (ok) I32(p, 24) = c; return ok; }
 W64(comdlg32, PrintDlgW, int, void *p) { return 0; } W64(comdlg32, PrintDlgExW, uint32_t, void *p) { return 0x80004001u; } W64(comdlg32, PageSetupDlgW, int, void *p) { return 0; } W64(comdlg32, CommDlgExtendedError, uint32_t, void) { return 0; } W64(comdlg32, ChooseFontW, int, void *p) { return 0; }

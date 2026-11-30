@@ -32,6 +32,9 @@ rm -rf "$T"
 for a in x86_64 arm64; do /usr/bin/python3 -c 'import sys; p=sys.argv[1]; b=open(p,"rb").read(); w=bytes.fromhex("47454d494e49"); n=b.count(w); assert n==1, n; open(p,"wb").write(b.replace(w,w[:3]+b"1"+w[4:]))' "$C/Resources/py/$a/bin/python3.12" || exit 1; done
 find "$C/Resources/py" -name '*.pyc' -delete; find "$C/Resources/py" -name __pycache__ -type d -empty -delete
 mkdir -p "$C/Resources/bin"; cp "$X/7z/7zz" "$C/Resources/bin/"; cp "$X/7z/License.txt" "$C/Resources/bin/7zz-License.txt"
+# 32-bit system libraries older games use without shipping them (msvcr80/90, d3dx9_NN), from Microsoft's redistributables
+# (tools/fetch_sys32.sh); a DAISY_SYS that already holds x86/ keeps its own
+[ -f "$C/Resources/kit/sys/x86/msvcr80.dll" ] || DAISY_7ZZ="$C/Resources/bin/7zz" "$H/tools/fetch_sys32.sh" "$C/Resources/kit/sys/x86" >/dev/null || { echo "could not fetch the 32-bit system libraries" >&2; exit 1; }
 cat > "$C/Info.plist" <<'P'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

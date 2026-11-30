@@ -225,10 +225,13 @@ class MachO:
     def is_exec(self, rva):
         return any(va <= rva < va + vs and ch for _, va, vs, _, _, ch in self.sections)
 
-    def code_bytes(self, rva):
+    def code_bytes(self, rva, n=None):
+        """The code bytes from rva to the end of its section (at most n of them), and where that section ends. A
+        decoder reading one instruction asks for 16: slicing to the section's end copied megabytes per instruction."""
         for _, va, vs, rs, rp, ch in self.sections:
             if va <= rva < va + rs and ch:
-                return self.b[rp + (rva - va):rp + rs], va + rs
+                a = rp + (rva - va)
+                return self.b[a:rp + rs if n is None else min(a + n, rp + rs)], va + rs
         return None, None
 
     def text_range(self):
