@@ -29,24 +29,51 @@ COM(IDirect3D9, Release, 1) { return --((uint32_t *)P(a[0]))[CO_REF]; }
 COM(IDirect3D9, GetAdapterCount, 1) { return 1; }
 COM(IDirect3D9, GetAdapterIdentifier, 4) {
     uint8_t *id = P(a[3]); memset(id, 0, 1100);
-    strcpy((char *)id, "nv4_disp.dll"); strcpy((char *)id + 512, "NVIDIA GeForce 7800 GTX"); strcpy((char *)id + 1024, "\\\\.\\DISPLAY1");
-    /* DriverVersion 6.14.10.8198 (ForceWare 81.98): LowPart = 10 << 16 | 8198, HighPart = 6 << 16 | 14.
-       The demo asks for at least the 77.30 driver it shipped with and shows an "update your driver" box below that. */
-    uint32_t *v = (uint32_t *)(id + 1056); v[0] = (10u << 16) | 8198; v[1] = (6u << 16) | 14;
-    v[2] = 0x10de; v[3] = 0x0091; v[4] = 0; v[5] = 0xa1;
+    /* The fastest card of the Direct3D 9 era, so a game's own hardware table (which knows nothing newer: an unknown
+       card gets its lowest settings) offers its highest detail on a Mac GPU that outruns it many times over. */
+    strcpy((char *)id, "nv4_disp.dll"); strcpy((char *)id + 512, "NVIDIA GeForce 8800 GTX"); strcpy((char *)id + 1024, "\\\\.\\DISPLAY1");
+    /* DriverVersion 6.14.11.6921 (ForceWare 169.21): LowPart = 11 << 16 | 6921, HighPart = 6 << 16 | 14.
+       A demo asks for at least the 77.30 driver it shipped with and shows an "update your driver" box below that. */
+    uint32_t *v = (uint32_t *)(id + 1056); v[0] = (11u << 16) | 6921; v[1] = (6u << 16) | 14;
+    v[2] = 0x10de; v[3] = 0x0191; v[4] = 0; v[5] = 0xa2;
     return D3D_OK;
 }
 static const uint32_t MODES[][2] = {{640,480},{800,600},{1024,768},{1152,864},{1280,720},{1280,768},{1280,800},{1280,960},
                                     {1280,1024},{1360,768},{1440,900},{1600,900},{1600,1200},{1680,1050},{1920,1080}};
-#define NMODES (sizeof MODES / sizeof *MODES)
-COM(IDirect3D9, GetAdapterModeCount, 3) { return a[2] == 22 || a[2] == 23 ? NMODES : 0; }
-COM(IDirect3D9, EnumAdapterModes, 5) {
-    if (a[3] >= NMODES) return D3DERR_INVALIDCALL;
-    uint32_t *m = P(a[4]); m[0] = MODES[a[3]][0]; m[1] = MODES[a[3]][1]; m[2] = 60; m[3] = a[2]; return D3D_OK;
+/* the list above, then the Mac display's own sizes (its pixels and its points: a Retina screen's native resolution
+   and the size the system draws at), in ascending order without repeats */
+static uint32_t g_modes[24][2]; static uint32_t g_nmodes;
+static void modes_init(void) {
+    if (g_nmodes) return;
+    uint32_t extra[2][2] = {{0, 0}, {0, 0}};
+    CGDirectDisplayID dpy = CGMainDisplayID(); CGRect b = CGDisplayBounds(dpy);
+    extra[0][0] = (uint32_t)b.size.width; extra[0][1] = (uint32_t)b.size.height;
+    CGDisplayModeRef dm = CGDisplayCopyDisplayMode(dpy);
+    if (dm) { extra[1][0] = (uint32_t)CGDisplayModeGetPixelWidth(dm); extra[1][1] = (uint32_t)CGDisplayModeGetPixelHeight(dm); CGDisplayModeRelease(dm); }
+    uint32_t all[24][2], n = 0;
+    for (size_t i = 0; i < sizeof MODES / sizeof *MODES; i++) { all[n][0] = MODES[i][0]; all[n][1] = MODES[i][1]; n++; }
+    for (int i = 0; i < 2; i++) if (extra[i][0] && extra[i][1]) { all[n][0] = extra[i][0]; all[n][1] = extra[i][1]; n++; }
+    for (uint32_t i = 0; i < n; i++) for (uint32_t j = i + 1; j < n; j++)
+        if (all[j][0] < all[i][0] || (all[j][0] == all[i][0] && all[j][1] < all[i][1])) { uint32_t t0 = all[i][0], t1 = all[i][1]; all[i][0] = all[j][0]; all[i][1] = all[j][1]; all[j][0] = t0; all[j][1] = t1; }
+    for (uint32_t i = 0; i < n; i++) if (!g_nmodes || all[i][0] != g_modes[g_nmodes - 1][0] || all[i][1] != g_modes[g_nmodes - 1][1]) { g_modes[g_nmodes][0] = all[i][0]; g_modes[g_nmodes][1] = all[i][1]; g_nmodes++; }
 }
+COM(IDirect3D9, GetAdapterModeCount, 3) { modes_init(); return a[2] == 22 || a[2] == 23 ? g_nmodes : 0; }
+COM(IDirect3D9, EnumAdapterModes, 5) {
+    modes_init(); if (a[3] >= g_nmodes) return D3DERR_INVALIDCALL;
+    uint32_t *m = P(a[4]); m[0] = g_modes[a[3]][0]; m[1] = g_modes[a[3]][1]; m[2] = 60; m[3] = a[2]; return D3D_OK;
+}
+/* The display's current mode, as Windows reports it: an exclusive-fullscreen device's mode while there is one (the
+   display was switched to it), otherwise the display's own pixels (a Retina screen's native size; its size in points
+   is what the system draws at, not a mode). A game offers resolutions up to this one and may size full-screen
+   effect textures from it: the size in points made it drop native resolution and place such effects off. */
 COM(IDirect3D9, GetAdapterDisplayMode, 3) {
-    CGRect b = CGDisplayBounds(CGMainDisplayID()); uint32_t *m = P(a[2]);
-    m[0] = b.size.width; m[1] = b.size.height; m[2] = 60; m[3] = 22; return D3D_OK;
+    uint32_t *m = P(a[2]); m[2] = 60; m[3] = 22;
+    extern int pe2_d3d_fullscreen_mode(uint32_t *w, uint32_t *h);
+    if (pe2_d3d_fullscreen_mode(&m[0], &m[1])) return D3D_OK;
+    CGDirectDisplayID dpy = CGMainDisplayID(); CGDisplayModeRef dm = CGDisplayCopyDisplayMode(dpy);
+    if (dm) { m[0] = (uint32_t)CGDisplayModeGetPixelWidth(dm); m[1] = (uint32_t)CGDisplayModeGetPixelHeight(dm); CGDisplayModeRelease(dm); }
+    else { CGRect b = CGDisplayBounds(dpy); m[0] = b.size.width; m[1] = b.size.height; }
+    return D3D_OK;
 }
 COM(IDirect3D9, CheckDeviceType, 6) { return D3D_OK; }
 static int fmt_ok(uint32_t f) {

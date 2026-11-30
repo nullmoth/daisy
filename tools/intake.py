@@ -38,6 +38,42 @@ def sections(f):
         o = struct.unpack_from('<I', b, 60)[0]; n, opt = struct.unpack_from('<H', b, o + 6)[0], struct.unpack_from('<H', b, o + 20)[0]
         return [b[o + 24 + opt + 40 * i:o + 32 + opt + 40 * i].rstrip(b'\0').decode('latin-1').lower() for i in range(n)]
     except Exception: return []
+def is_program(f):
+    """a Windows program (not a library), whatever its extension"""
+    try:
+        with open(f, 'rb') as h: b = h.read(4096)
+        o = struct.unpack_from('<I', b, 60)[0]
+        return b[:2] == b'MZ' and b[o:o+4] == b'PE\0\0' and not struct.unpack_from('<H', b, o + 22)[0] & 0x2000
+    except Exception: return False
+def launched(g):
+    """Many games start from a small launcher .exe that runs the real program, a Windows program kept under another
+    extension. Returns (real program, its arguments) or None. Three forms are known:
+      * a SkuDef beside the launcher (EA's SAGE games: C&C 3, Kane's Wrath, Red Alert 3, BFME 2) names it with
+        "set-exe <path>"; the launcher passes "-config <full path of the SkuDef>" (%GAMEDIR%: the game folder, see main.c)
+      * the launcher holds the program's file name (C&C Generals and BFME 1: game.dat)
+      * the program has the launcher's name with another extension (SafeDisc: game.exe loads game.icd)"""
+    d = os.path.dirname(g); stem = os.path.splitext(os.path.basename(g))[0].lower()
+    skus = sorted(glob.glob(glob.escape(d) + '/*.[sS][kK][uU][dD][eE][fF]'), key=lambda k: ('english' not in k.lower(), k.lower()))
+    for sku in skus:
+        for ln in open(sku, 'rb').read().decode('latin-1').splitlines():
+            ln = ln.strip()
+            if ln.lower().startswith('set-exe '):
+                rel = ln[8:].strip().strip('"').replace('\\', '/'); real = os.path.join(d, rel)
+                if not os.path.isfile(real):                                    # names differ in case on a Mac disk
+                    real = d
+                    for part in rel.split('/'):
+                        m = [x for x in os.listdir(real) if x.lower() == part.lower()] if os.path.isdir(real) else []
+                        if not m: real = None; break
+                        real = os.path.join(real, m[0])
+                if real and is_program(real): return real, ['-config', '%GAMEDIR%\\' + os.path.basename(sku)]   # a full path: the game reads it from its own folder otherwise
+    raw = open(g, 'rb').read().lower(); best = None
+    for f in glob.glob(glob.escape(d) + '/**/*', recursive=True):
+        n = os.path.basename(f).lower(); x = os.path.splitext(n)[1]
+        if x in ('.exe', '.dll', '.sys', '.ocx', '.ax', '.cpl', '.drv', '.asi', '.flt', '.mui', '.tlb', '.scr') or not os.path.isfile(f): continue
+        if f.count(os.sep) - d.count(os.sep) > 3 or os.path.getsize(f) <= os.path.getsize(g) or not is_program(f): continue
+        if os.path.splitext(n)[0] == stem or n.encode() in raw or n.encode('utf-16le') in raw:
+            if not best or os.path.getsize(f) > os.path.getsize(best): best = f
+    return (best, []) if best else None
 pick = None
 if os.path.isdir(src): out = src
 else:
@@ -52,7 +88,10 @@ e = exes(out)
 if pick: e = [x for x in e if x[1] == pick] or [(0, pick, pe(pick))]
 if not e: sys.exit('no Windows program found')
 if '.bind' in sections(e[0][1]): sys.exit("the game's program is locked by Steam's DRM (SteamStub), which DAISY cannot rewrite")
-_, g, b = e[0]; f = os.path.dirname(g); top = f; eng = ''
+_, g, b = e[0]; f = os.path.dirname(g); top = f; eng = ''; args = []; launcher = ''
+if b == 32 and (lr := launched(g)):                  # the program the launcher runs; the launcher's folder stays the game's
+    launcher = os.path.basename(g); g, args = lr
+exe = os.path.relpath(g, f)
 if f.replace('\\', '/').endswith('Binaries/Win64'): top = os.path.dirname(os.path.dirname(os.path.dirname(f))); eng = 'Unreal'
 elif os.path.exists(f + '/UnityPlayer.dll'): eng = 'Unity IL2CPP' if os.path.exists(f + '/GameAssembly.dll') else 'Unity Mono (makes code while running: not supported)'
-print(json.dumps(dict(folder=f, exe=os.path.basename(g), bits=b, top=top, engine=eng, anticheat=anticheat.found(top), offline=bool(anticheat.found(top)))))
+print(json.dumps(dict(folder=f, exe=exe, bits=b, top=top, engine=eng, args=','.join(args), launcher=launcher, anticheat=anticheat.found(top), offline=bool(anticheat.found(top)))))
