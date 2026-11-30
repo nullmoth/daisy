@@ -27,8 +27,10 @@ struct res {
     uint32_t *sub_obj;
     uint8_t **shadow; uint32_t *pitch, *slice;
     uint8_t gpu_dirty;
+    uint8_t dead;                      /* released by the program, waiting to be freed (d3d9_device.m free_pending) */
     res *parent; uint32_t level, face;
     uint32_t size, fvf; backing *bk; uint32_t locked_off;
+    int32_t lk_rect[4]; uint32_t lk_sub; uint8_t lk_part;   /* the rectangle the open LockRect named, if it named one */
     uint32_t *elems; uint32_t nelem; uint32_t decl_id;
     uint32_t *code; uint32_t ncode; shader_info_t info; uint32_t sh_id;
     uint32_t qtype; uint64_t qsubmit; uint32_t qissued;
@@ -76,7 +78,7 @@ static inline void pp_out(uint32_t *d, const uint32_t *s, gp hwnd) {
 typedef struct {
     uint32_t obj;
     id<MTLDevice> dev; id<MTLCommandQueue> q; CAMetalLayer *layer;
-    id<MTLCommandBuffer> cmd; id<MTLRenderCommandEncoder> enc;
+    id<MTLCommandBuffer> cmd; id<MTLRenderCommandEncoder> enc; id<MTLBlitCommandEncoder> blit;
     uint64_t submit; _Atomic uint64_t done; dispatch_semaphore_t inflight;
     dstate s; sblock *rec;
     uint32_t pp[14]; gp hwnd;
@@ -94,6 +96,7 @@ extern device *g_dev;
 
 void cmd_begin(device *d);
 void enc_end(device *d);
+uint32_t ring_alloc(device *d, uint32_t size, uint32_t align, void **ptr, id<MTLBuffer> *buf);
 void cmd_commit(device *d, int wait);
 void begin_pass(device *d);
 res *res_new(int kind);

@@ -67,7 +67,19 @@ static const char *DID_M[] = {"QueryInterface", "AddRef", "Release", "GetCapabil
     "GetObjectInfo", "GetDeviceInfo", "RunControlPanel", "Initialize", "CreateEffect", "EnumEffects", "GetEffectInfo",
     "GetForceFeedbackState", "SendForceFeedbackCommand", "EnumCreatedEffectObjects", "Escape", "Poll", "SendDeviceData",
     "EnumEffectsInFile", "WriteEffectToFile", "BuildActionMap", "SetActionMap", "GetImageInfo"};
-typedef struct { uint32_t vtbl, ref, kind, exclusive, acquired; int32_t lx, ly, lz; uint8_t lastbtn[8]; uint32_t seq; } didev;
+typedef struct { uint32_t vtbl, ref, kind, exclusive, acquired; int32_t lx, ly, lz; uint8_t lastbtn[8]; uint32_t seq; uint32_t fg, epoch; } didev;
+/* Focus, as Windows gives DirectInput: a DISCL_FOREGROUND device is unacquired when its program is deactivated; the
+   next read says DIERR_INPUTLOST, and Acquire fails (DIERR_OTHERAPPHASPRIO) until the program is active again. Games
+   take the lost input as their cue to pause (C&C 3 opens its pause menu on return). The window layer reports the
+   program's activation here (pe2_input_focus). */
+static volatile int g_inactive; static volatile uint32_t g_focus_epoch;
+void pe2_input_focus(int active) { if (!active && !g_inactive) g_focus_epoch++; g_inactive = !active; }
+static int di_lost(didev *d) {   /* a foreground device that lost its acquisition to a deactivation */
+    if (!d->fg || !d->acquired || (!g_inactive && d->epoch == g_focus_epoch)) return 0;
+    d->acquired = 0; if (d->kind == 2) pe2_set_mouse_capture(0);
+    if (getenv("PE2_INPUTLOG")) fprintf(stderr, "pe2: DInput kind %u input lost (program deactivated)\n", d->kind);
+    return 1;
+}
 static uint32_t g_di_vt, g_did_vt;
 NATIVE(dinput8, DirectInput8Create, 5) {
     if (!g_di_vt) g_di_vt = com_vtable("IDirectInput8A", DI_M, 11);
@@ -101,8 +113,9 @@ COM(IDirectInputDevice8A, EnumObjects, 4) { return 0; }
 COM(IDirectInputDevice8A, GetProperty, 3) { return 0; }
 COM(IDirectInputDevice8A, SetProperty, 3) { return 0; }
 COM(IDirectInputDevice8A, Acquire, 1) {
-    didev *d = P(a[0]); if (d->acquired) return 1;   /* S_FALSE, no effect: pending motion must survive */
-    d->acquired = 1;
+    didev *d = P(a[0]); di_lost(d); if (d->acquired) return 1;   /* S_FALSE, no effect: pending motion must survive */
+    if (d->fg && g_inactive) return 0x80070005;      /* DIERR_OTHERAPPHASPRIO: in the background */
+    d->acquired = 1; d->epoch = g_focus_epoch;
     if (getenv("PE2_INPUTLOG")) fprintf(stderr, "pe2: DInput acquire kind %u exclusive %u\n", d->kind, d->exclusive);
     if (d->kind == 2) { if (d->exclusive && !getenv("PE2_NO_MOUSE_CAPTURE")) pe2_set_mouse_capture(1); pe2_mouse_dx = pe2_mouse_dy = pe2_mouse_dz = 0; }
     return 0;
@@ -111,6 +124,7 @@ COM(IDirectInputDevice8A, Unacquire, 1) { didev *d = P(a[0]); d->acquired = 0; i
 static void pump_if_main(void) { if (pthread_main_np()) pe2_pump_events(); }
 COM(IDirectInputDevice8A, GetDeviceState, 3) {
     didev *d = P(a[0]); pump_if_main();
+    if (di_lost(d)) return 0x8007001E;              /* DIERR_INPUTLOST */
     if (!d->acquired) return 0x8007000C;           /* DIERR_NOTACQUIRED */
     if (d->kind == 1) { memcpy(P(a[2]), pe2_dik, a[1] < 256 ? a[1] : 256); return 0; }
     int32_t *m = P(a[2]); memset(m, 0, a[1]);
@@ -122,6 +136,7 @@ COM(IDirectInputDevice8A, GetDeviceData, 5) {
     didev *d = P(a[0]); pump_if_main();
     uint32_t cap = *(uint32_t *)P(a[3]), n = 0, osz = a[1] ? a[1] : 20;
     uint8_t *out = a[2] ? P(a[2]) : 0;
+    if (di_lost(d)) { *(uint32_t *)P(a[3]) = 0; return 0x8007001E; }   /* DIERR_INPUTLOST */
     if (!d->acquired) { *(uint32_t *)P(a[3]) = 0; return 0x8007000C; }
     #define EMIT(ofs, data) do { if (out && n < cap) { uint32_t *e = (uint32_t *)(out + n * osz); memset(e, 0, osz); e[0] = (ofs); e[1] = (data); e[2] = (uint32_t)(clock() / 1000); e[3] = d->seq++; } n++; } while (0)
     if (d->kind == 1) {
@@ -138,14 +153,16 @@ COM(IDirectInputDevice8A, GetDeviceData, 5) {
             pe2_mouse_press[b] = 0; EMIT(12 + b, pe2_mouse_btn[b]); d->lastbtn[b] = pe2_mouse_btn[b]; }
     }
     *(uint32_t *)P(a[3]) = n < cap ? n : cap;
+    if (n && getenv("PE2_INPUTLOG")) { fprintf(stderr, "pe2: DInput %s read %u:", d->kind == 1 ? "keys" : "mouse", n < cap ? n : cap);
+        for (uint32_t i = 0; out && i < n && i < cap && i < 6; i++) { uint32_t *e = (uint32_t *)(out + i * osz); fprintf(stderr, " %#x=%d", e[0], (int32_t)e[1]); } fputc('\n', stderr); }
     return 0;
 }
 COM(IDirectInputDevice8A, SetDataFormat, 2) { return 0; }
 COM(IDirectInputDevice8A, SetEventNotification, 2) { return 0; }
-COM(IDirectInputDevice8A, SetCooperativeLevel, 3) { didev *d = P(a[0]); d->exclusive = a[2] & 1; return 0; }
+COM(IDirectInputDevice8A, SetCooperativeLevel, 3) { didev *d = P(a[0]); d->exclusive = a[2] & 1; d->fg = (a[2] & 4) != 0; if (getenv("PE2_INPUTLOG")) fprintf(stderr, "pe2: DInput kind %u cooperative %#x\n", d->kind, a[2]); return 0; }
 COM(IDirectInputDevice8A, GetDeviceInfo, 2) { uint32_t *i = P(a[1]); uint32_t sz = i[0]; memset(i + 1, 0, sz - 4); return 0; }
 COM(IDirectInputDevice8A, GetObjectInfo, 4) { return 0x80070057; }
-COM(IDirectInputDevice8A, Poll, 1) { pump_if_main(); return 1; }   /* DI_NOEFFECT */
+COM(IDirectInputDevice8A, Poll, 1) { pump_if_main(); return di_lost(P(a[0])) ? 0x8007001E : 1; }   /* DI_NOEFFECT */
 
 /* ---------------- winmm (waveOut has no device; DirectSound is in dsound.c) ---------------- */
 NATIVE(winmm, timeGetTime, 0) { struct timespec t; clock_gettime(CLOCK_UPTIME_RAW, &t); return (uint32_t)(t.tv_sec * 1000 + t.tv_nsec / 1000000); }
