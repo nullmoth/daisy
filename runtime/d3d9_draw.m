@@ -118,9 +118,13 @@ static id<MTLLibrary> g_aot; static int g_aot_tried; static id<MTLDevice> g_srcd
 /* A program converted on a Mac without the Metal compiler carries its shaders as Metal source instead of a compiled
    library: one file per function in Resources/<library>-src, written when it was converted. The system compiles
    each on first use. Nothing is translated here: the source is already Metal. */
+#include <pthread.h>
+static pthread_mutex_t g_fn_lock = PTHREAD_MUTEX_INITIALIZER;   /* source_function's cache: the warm-up threads use it too */
 static id<MTLFunction> source_function(NSString *name) {
-    static NSMutableDictionary *seen; if (!seen) seen = [NSMutableDictionary new];
-    id c = seen[name]; if (c) return c == (id)NSNull.null ? nil : [c retain];   /* the caller owns what it gets and releases it; the cache keeps its own reference */
+    static NSMutableDictionary *seen;
+    pthread_mutex_lock(&g_fn_lock); if (!seen) seen = [NSMutableDictionary new];
+    id c = [seen[name] retain]; pthread_mutex_unlock(&g_fn_lock);
+    if (c) { if (c == (id)NSNull.null) { [c release]; return nil; } return c; }   /* the caller owns what it gets and releases it; the cache keeps its own reference */
     NSString *p = [[NSBundle mainBundle] pathForResource:name ofType:@"metal" inDirectory:SHADERLIB @"-src"]; id<MTLFunction> f = nil;
     if (!p && learn_dir()) { p = [NSString stringWithFormat:@"%s/%@.metal", learn_dir(), name]; if (access(p.fileSystemRepresentation, R_OK)) p = nil; }
     NSString *src = p ? [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil] : nil;
@@ -130,7 +134,9 @@ static id<MTLFunction> source_function(NSString *name) {
         id<MTLLibrary> l = [g_srcdev newLibraryWithSource:src options:o error:&e]; f = [l newFunctionWithName:name]; [l release]; [o release];   /* the function keeps its library */
         if (!f) fprintf(stderr, "d3d: shader source %s did not compile: %s\n", name.UTF8String, e.localizedDescription.UTF8String ?: "no such function");
     }
-    if (f || src) seen[name] = f ?: (id)NSNull.null;   /* a name with no source yet may get one (make_source) */
+    pthread_mutex_lock(&g_fn_lock);
+    if (f || src) { id prev = seen[name]; if (prev && prev != (id)NSNull.null && f) { [f release]; f = [prev retain]; } else seen[name] = f ?: (id)NSNull.null; }   /* a name with no source yet may get one (make_source) */
+    pthread_mutex_unlock(&g_fn_lock);
     return f;
 }
 /* A shader the program has not used before: its recipe (learn) is turned into Metal source by the converter's shader
@@ -167,8 +173,9 @@ static void learn(const char *name, uint32_t kind, const shader_key *k, const vl
     if (k) r.key = *k; if (l) r.link = *l; if (f) r.ff = *f;
     FILE *o = fopen(path, "wb"); if (!o) return; fwrite(&r, sizeof r, 1, o); if (n) fwrite(code, 4, n, o); fclose(o);
 }
-static id<MTLFunction> shader_function(device *d, res *sh, const shader_key *k0, res *ps_for_link) {
-    load_library(d);
+/* the function name a shader gets under a key (its code hash and the variant the key makes), and the key and link
+   its source is generated with */
+static void shader_name(res *sh, const shader_key *k0, res *ps_for_link, char name[48], shader_key *kout, vlink *lout) {
     shader_key k = *k0;
     vlink link = {0};
     uint32_t variant = 0;
@@ -181,22 +188,30 @@ static id<MTLFunction> shader_function(device *d, res *sh, const shader_key *k0,
         k.depth_mask = dm; k.proj_mask = pm; for (int i = 0; i < 16; i++) k.samp_kind[i] = kinds[i] ? kinds[i] : 2;
         int any = dm || pm; for (int i = 0; i < 16; i++) any |= kinds[i];
         if (any) variant = (uint32_t)fnv64(kinds, 16) ^ dm * 40503u ^ pm * 2654435761u;
+        if (k.points == 2) variant ^= 0x85ebca6bu;                   /* point sprites read their coordinates */
     } else {
         if (k.points) variant ^= 0x9e3779b9u;
         if (sh->info.major >= 3 && ps_for_link) { link = ps_for_link->info.link; variant ^= (uint32_t)fnv64(&link, sizeof link); }
     }
-    char name[48];
-    snprintf(name, sizeof name, "%s_%016llx", sh->info.ps ? "ps" : "vs", fnv64(sh->code, 4 * sh->ncode));
-    if (variant) snprintf(name + strlen(name), sizeof name - strlen(name), "_v%08x", variant);
+    snprintf(name, 48, "%s_%016llx", sh->info.ps ? "ps" : "vs", fnv64(sh->code, 4 * sh->ncode));
+    if (variant) snprintf(name + strlen(name), 48 - strlen(name), "_v%08x", variant);
+    *kout = k; *lout = link;
+}
+static id<MTLFunction> shader_function(device *d, res *sh, const shader_key *k0, res *ps_for_link) {
+    load_library(d);
+    char name[48]; shader_key k; vlink link; shader_name(sh, k0, ps_for_link, name, &k, &link);
     NSString *ns = [NSString stringWithUTF8String:name];
     if (g_aot) { id<MTLFunction> f = [g_aot newFunctionWithName:ns]; if (f) return f; }
     { id<MTLFunction> f = source_function(ns); if (f) return f; }
     learn(name, sh->info.ps ? 1 : 0, &k, &link, 0, sh->code, sh->ncode);
     { id<MTLFunction> f = make_source(name); if (!f) report_missing(name); return f; }
 }
-static id<MTLFunction> ff_function(const ff_key *f, const vlink *link, int ps) {
+static void ff_name(const ff_key *f, const vlink *link, int ps, char name[48]) {
     struct { ff_key f; vlink l; } key; memset(&key, 0, sizeof key); key.f = *f; if (!ps) key.l = *link;
-    char name[48]; snprintf(name, sizeof name, "%s_%016llx", ps ? "ffp" : "ffv", fnv64(&key, sizeof key));
+    snprintf(name, 48, "%s_%016llx", ps ? "ffp" : "ffv", fnv64(&key, sizeof key));
+}
+static id<MTLFunction> ff_function(const ff_key *f, const vlink *link, int ps) {
+    char name[48]; ff_name(f, link, ps, name);
     id<MTLFunction> fn = [g_aot newFunctionWithName:[NSString stringWithUTF8String:name]];
     if (!fn) fn = source_function([NSString stringWithUTF8String:name]);
     if (!fn) { learn(name, ps ? 3 : 2, 0, link, f, 0, 0); fn = make_source(name); if (!fn) report_missing(name); }
@@ -212,73 +227,189 @@ void d3d_harvest_shader(res *sh) {
     if ([[NSBundle mainBundle] pathForResource:[NSString stringWithUTF8String:name] ofType:@"metal" inDirectory:SHADERLIB @"-src"]) return;   /* carried as source */
     vlink none = {0}; learn(name, sh->info.ps ? 1 : 0, &k, &none, 0, sh->code, sh->ncode);
 }
+static id<MTLRenderPipelineState> pipeline_lookup(device *d, pkey *k, const elem *el, int nel, res *vs, res *ps);
+static id<MTLRenderPipelineState> pipeline_make(device *d, pkey *k, NSData *key, const elem *el, int nel, res *vs, res *ps);
+/* the previous draw's key and pipeline: consecutive draws often share one, and the dictionary lookup (a key object
+   and a hash of the whole key) is skipped then. Pipelines stay in d->pipes for the device's life, so it stays valid. */
 static id<MTLRenderPipelineState> pipeline(device *d, pkey *k, const elem *el, int nel, res *vs, res *ps) {
+    static pkey last; static id<MTLRenderPipelineState> last_p; static device *last_d;
+    if (last_d == d && !memcmp(&last, k, sizeof *k)) return last_p;
+    id<MTLRenderPipelineState> p = pipeline_lookup(d, k, el, nel, vs, ps);
+    memcpy(&last, k, sizeof *k); last_p = p; last_d = d;
+    return p;
+}
+static id<MTLRenderPipelineState> pipeline_lookup(device *d, pkey *k, const elem *el, int nel, res *vs, res *ps) {
     NSData *key = [NSData dataWithBytes:k length:sizeof *k];
     id<MTLRenderPipelineState> p = d->pipes[key];
     if (p) return (id)p == (id)[NSNull null] ? nil : p;
-    id<MTLFunction> vf = vs ? shader_function(d, vs, &k->vk, ps) : nil, pf = ps ? shader_function(d, ps, &k->pk, 0) : nil;
-    if (!vs || !ps) {
-        load_library(d); vlink link = {0}; if (ps) link = ps->info.link;
-        if (!vs) vf = ff_function(&k->ff, &link, 0);
-        if (!ps) pf = ff_function(&k->ff, &link, 1);
-    }
-    if (!vf || !pf) { [vf release]; [pf release]; d->pipes[key] = [NSNull null]; return nil; }
-    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
-    pd.vertexFunction = vf; pd.fragmentFunction = pf; [vf release]; [pf release];
+    double t0 = CACurrentMediaTime(); d->n_pipe++;
+    p = pipeline_make(d, k, key, el, nel, vs, ps);
+    d->t_pipe += CACurrentMediaTime() - t0;
+    return p;
+}
+/* ---- pipeline warm-up ----
+   Making a pipeline compiles its two shaders (from the learned Metal source) and the pipeline itself; a scene that
+   brings in new effects (a building blowing up: fire, smoke, debris) made dozens at once mid-game, a visible hitch of a
+   few hundred milliseconds. Every pipeline made is recorded in the learn folder (pipelines.bin) by what Metal needs to
+   make it again: its function names, vertex layout, attachments and blending. When the game creates its device, the
+   recorded ones are made on background threads, so by the time a battle needs them they are ready. A pipeline is
+   found by that description, so the game's own object ids (which change from run to run) do not matter. */
+typedef struct {
+    uint32_t magic;
+    char vf[48], pf[48];
+    uint32_t slots; uint8_t afmt[31], abuf[31]; uint16_t aoff[31];
+    uint32_t lays; uint32_t lstride[31], lrate[31]; uint8_t lfn[31];
+    uint32_t cfmt[4]; uint8_t cmask[4], cblend[4], csrc[4], cdst[4], cop[4], csa[4], cda[4], copa[4];
+    uint32_t dsfmt, stfmt; uint32_t points;
+} pdesc;
+#define PDESC_MAGIC 0x31445050u   /* "PPD1" */
+static pthread_mutex_t g_warm_lock = PTHREAD_MUTEX_INITIALIZER;
+static NSMutableDictionary *g_warm;        /* NSData(pdesc) -> pipeline, or NSNull when it could not be made */
+static NSMutableSet *g_recorded;           /* descriptions already in pipelines.bin */
+static _Atomic int g_warm_left;
+
+static void pdesc_fill(pdesc *q, pkey *k, const elem *el, int nel, res *vs, const char *vname, const char *pname) {
+    memset(q, 0, sizeof *q); q->magic = PDESC_MAGIC;
+    snprintf(q->vf, sizeof q->vf, "%s", vname); snprintf(q->pf, sizeof q->pf, "%s", pname);
     /* elements go to the fixed slots the shaders read (attr_slot_for); inputs the layout lacks read (0,0,0,1) */
-    MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
-    uint32_t used_streams = 0, slots = 0;
+    uint32_t used_streams = 0;
     for (int i = 0; i < nel; i++) {
         int sl = attr_slot_for(el[i].usage, el[i].index);
-        if (sl < 0 || (slots >> sl & 1)) continue;
-        slots |= 1u << sl;
-        uint8_t isint; vd.attributes[sl].format = vfmt(el[i].type, &isint);
-        vd.attributes[sl].offset = el[i].offset; vd.attributes[sl].bufferIndex = 16 + el[i].stream;
+        if (sl < 0 || (q->slots >> sl & 1)) continue;
+        q->slots |= 1u << sl;
+        uint8_t isint; q->afmt[sl] = (uint8_t)vfmt(el[i].type, &isint); q->aoff[sl] = el[i].offset; q->abuf[sl] = 16 + el[i].stream;
         used_streams |= 1u << el[i].stream;
     }
     uint32_t want = 0;
     if (vs) { for (int v = 0; v < 16; v++) if (vs->info.vin_used[v]) { int sl = attr_slot_for(vs->info.vin_usage[v], vs->info.vin_index[v]); if (sl >= 0) want |= 1u << sl; } }
     else { want = 1; for (int i = 0; i < 8; i++) if (k->ff.attr_tex[i] >= 0) want |= 1u << (10 + i); if (k->ff.attr_diffuse >= 0) want |= 1u << 5; if (k->ff.attr_specular >= 0) want |= 1u << 6; }
     int defaults = 0;
-    for (int sl = 0; sl < 31; sl++) if ((want >> sl & 1) && !(slots >> sl & 1)) {
-        vd.attributes[sl].format = MTLVertexFormatFloat4; vd.attributes[sl].offset = 0; vd.attributes[sl].bufferIndex = ATTR_DEFAULT_BUFFER; defaults = 1;
+    for (int sl = 0; sl < 31; sl++) if ((want >> sl & 1) && !(q->slots >> sl & 1)) {
+        q->slots |= 1u << sl; q->afmt[sl] = (uint8_t)MTLVertexFormatFloat4; q->aoff[sl] = 0; q->abuf[sl] = ATTR_DEFAULT_BUFFER; defaults = 1;
     }
     /* a layout no attribute reads is an error on Apple's drivers (assertion at pipeline creation on an M1) */
-    if (defaults) { vd.layouts[ATTR_DEFAULT_BUFFER].stepFunction = MTLVertexStepFunctionConstant; vd.layouts[ATTR_DEFAULT_BUFFER].stepRate = 0; vd.layouts[ATTR_DEFAULT_BUFFER].stride = 16; }
+    if (defaults) { q->lays |= 1u << ATTR_DEFAULT_BUFFER; q->lfn[ATTR_DEFAULT_BUFFER] = (uint8_t)MTLVertexStepFunctionConstant; q->lrate[ATTR_DEFAULT_BUFFER] = 0; q->lstride[ATTR_DEFAULT_BUFFER] = 16; }
     for (int s = 0; s < 16; s++) if (used_streams >> s & 1) {
-        uint32_t st = k->strides[s];
-        if (!st) { vd.layouts[16 + s].stepFunction = MTLVertexStepFunctionConstant; vd.layouts[16 + s].stepRate = 0; vd.layouts[16 + s].stride = 16; }
+        uint32_t st = k->strides[s], b = 16 + s; q->lays |= 1u << b;
+        if (!st) { q->lfn[b] = (uint8_t)MTLVertexStepFunctionConstant; q->lrate[b] = 0; q->lstride[b] = 16; }
         else {
-            vd.layouts[16 + s].stride = (st + 3) & ~3u;
-            if (k->stepfn[s]) { vd.layouts[16 + s].stepFunction = MTLVertexStepFunctionPerInstance; vd.layouts[16 + s].stepRate = k->stepfn[s]; }
+            q->lstride[b] = (st + 3) & ~3u; q->lfn[b] = (uint8_t)MTLVertexStepFunctionPerVertex; q->lrate[b] = 1;
+            if (k->stepfn[s]) { q->lfn[b] = (uint8_t)MTLVertexStepFunctionPerInstance; q->lrate[b] = k->stepfn[s]; }
         }
     }
-    pd.vertexDescriptor = vd;
     for (int i = 0; i < 4; i++) {
         if (!k->rtfmt[i]) continue;
-        MTLRenderPipelineColorAttachmentDescriptor *ca = pd.colorAttachments[i];
-        ca.pixelFormat = (MTLPixelFormat)k->rtfmt[i];
+        q->cfmt[i] = k->rtfmt[i];
         uint32_t mask = (k->blend[8] >> (4 * i)) & 0xf;
-        ca.writeMask = (mask & 1 ? MTLColorWriteMaskRed : 0) | (mask & 2 ? MTLColorWriteMaskGreen : 0) | (mask & 4 ? MTLColorWriteMaskBlue : 0) | (mask & 8 ? MTLColorWriteMaskAlpha : 0);
+        q->cmask[i] = (mask & 1 ? MTLColorWriteMaskRed : 0) | (mask & 2 ? MTLColorWriteMaskGreen : 0) | (mask & 4 ? MTLColorWriteMaskBlue : 0) | (mask & 8 ? MTLColorWriteMaskAlpha : 0);
         if (k->blend[0]) {
-            uint32_t s = k->blend[1], dd = k->blend[2];
-            if (s == 12) { s = 5; dd = 6; } else if (s == 13) { s = 6; dd = 5; }
-            ca.blendingEnabled = YES;
-            ca.sourceRGBBlendFactor = bf(s, 0); ca.destinationRGBBlendFactor = bf(dd, 0); ca.rgbBlendOperation = bop(k->blend[3]);
-            if (k->blend[4]) { ca.sourceAlphaBlendFactor = bf(k->blend[5], 1); ca.destinationAlphaBlendFactor = bf(k->blend[6], 1); ca.alphaBlendOperation = bop(k->blend[7]); }
-            else { ca.sourceAlphaBlendFactor = bf(s, 1); ca.destinationAlphaBlendFactor = bf(dd, 1); ca.alphaBlendOperation = bop(k->blend[3]); }
+            uint32_t sf = k->blend[1], dd = k->blend[2];
+            if (sf == 12) { sf = 5; dd = 6; } else if (sf == 13) { sf = 6; dd = 5; }
+            q->cblend[i] = 1;
+            q->csrc[i] = (uint8_t)bf(sf, 0); q->cdst[i] = (uint8_t)bf(dd, 0); q->cop[i] = (uint8_t)bop(k->blend[3]);
+            if (k->blend[4]) { q->csa[i] = (uint8_t)bf(k->blend[5], 1); q->cda[i] = (uint8_t)bf(k->blend[6], 1); q->copa[i] = (uint8_t)bop(k->blend[7]); }
+            else { q->csa[i] = (uint8_t)bf(sf, 1); q->cda[i] = (uint8_t)bf(dd, 1); q->copa[i] = (uint8_t)bop(k->blend[3]); }
         }
     }
-    pd.depthAttachmentPixelFormat = (MTLPixelFormat)k->dsfmt;
-    pd.stencilAttachmentPixelFormat = (MTLPixelFormat)k->stfmt;
-    if (k->blend[9]) pd.inputPrimitiveTopology = MTLPrimitiveTopologyClassPoint;
-    NSError *e = nil;
-    p = [d->dev newRenderPipelineStateWithDescriptor:pd error:&e];
+    q->dsfmt = k->dsfmt; q->stfmt = k->stfmt; q->points = k->blend[9] != 0;
+}
+static id<MTLRenderPipelineState> pdesc_make(id<MTLDevice> dev, const pdesc *q, id<MTLFunction> vf, id<MTLFunction> pf, NSError **err) {
+    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+    pd.vertexFunction = vf; pd.fragmentFunction = pf;
+    MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
+    for (int sl = 0; sl < 31; sl++) if (q->slots >> sl & 1) { vd.attributes[sl].format = (MTLVertexFormat)q->afmt[sl]; vd.attributes[sl].offset = q->aoff[sl]; vd.attributes[sl].bufferIndex = q->abuf[sl]; }
+    for (int b = 0; b < 31; b++) if (q->lays >> b & 1) { vd.layouts[b].stride = q->lstride[b]; vd.layouts[b].stepFunction = (MTLVertexStepFunction)q->lfn[b]; vd.layouts[b].stepRate = q->lrate[b]; }
+    pd.vertexDescriptor = vd;
+    for (int i = 0; i < 4; i++) {
+        if (!q->cfmt[i]) continue;
+        MTLRenderPipelineColorAttachmentDescriptor *ca = pd.colorAttachments[i];
+        ca.pixelFormat = (MTLPixelFormat)q->cfmt[i]; ca.writeMask = q->cmask[i];
+        if (q->cblend[i]) {
+            ca.blendingEnabled = YES;
+            ca.sourceRGBBlendFactor = (MTLBlendFactor)q->csrc[i]; ca.destinationRGBBlendFactor = (MTLBlendFactor)q->cdst[i]; ca.rgbBlendOperation = (MTLBlendOperation)q->cop[i];
+            ca.sourceAlphaBlendFactor = (MTLBlendFactor)q->csa[i]; ca.destinationAlphaBlendFactor = (MTLBlendFactor)q->cda[i]; ca.alphaBlendOperation = (MTLBlendOperation)q->copa[i];
+        }
+    }
+    pd.depthAttachmentPixelFormat = (MTLPixelFormat)q->dsfmt;
+    pd.stencilAttachmentPixelFormat = (MTLPixelFormat)q->stfmt;
+    if (q->points) pd.inputPrimitiveTopology = MTLPrimitiveTopologyClassPoint;
+    id<MTLRenderPipelineState> p = [dev newRenderPipelineStateWithDescriptor:pd error:err];
     [pd release];
+    return p;
+}
+static void pdesc_record(const pdesc *q, NSData *qd) {
+    const char *dir = learn_dir(); if (!dir) return;
+    pthread_mutex_lock(&g_warm_lock);
+    int fresh = g_recorded && ![g_recorded containsObject:qd];
+    if (fresh) [g_recorded addObject:qd];
+    pthread_mutex_unlock(&g_warm_lock);
+    if (!fresh) return;
+    char path[1100]; snprintf(path, sizeof path, "%s/pipelines.bin", dir);
+    FILE *o = fopen(path, "ab"); if (!o) return; fwrite(q, sizeof *q, 1, o); fclose(o);
+}
+/* a function by name, as the draw would find it: the app's compiled library, else the learned source */
+static id<MTLFunction> fn_by_name(const char *name) {
+    NSString *ns = [NSString stringWithUTF8String:name];
+    if (g_aot) { id<MTLFunction> f = [g_aot newFunctionWithName:ns]; if (f) return f; }
+    return source_function(ns);
+}
+/* at device creation: every recorded pipeline, made on background threads (Metal makes pipelines on any thread) */
+void d3d_warm_pipelines(device *d) {
+    static int once; if (once) return; once = 1;
+    if (getenv("PE2_NO_WARM")) return;
+    g_warm = [NSMutableDictionary new]; g_recorded = [NSMutableSet new];
+    const char *dir = learn_dir(); if (!dir) return;
+    load_library(d);
+    char path[1100]; snprintf(path, sizeof path, "%s/pipelines.bin", dir);
+    NSData *all = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:path]]; if (!all) return;
+    NSUInteger n = all.length / sizeof(pdesc); const pdesc *v = all.bytes; NSMutableArray *todo = [NSMutableArray array];
+    for (NSUInteger i = 0; i < n; i++) {
+        if (v[i].magic != PDESC_MAGIC) continue;
+        NSData *qd = [NSData dataWithBytes:&v[i] length:sizeof(pdesc)];
+        if ([g_recorded containsObject:qd]) continue;
+        [g_recorded addObject:qd]; [todo addObject:qd];
+    }
+    id<MTLDevice> dev = [d->dev retain]; double t0 = CACurrentMediaTime(); NSUInteger total = todo.count;
+    atomic_store(&g_warm_left, (int)total);
+    fprintf(stderr, "d3d: making %lu recorded pipelines in the background\n", (unsigned long)total);
+    [todo retain];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        dispatch_apply(total, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^(size_t i) { @autoreleasepool {
+            NSData *qd = todo[i]; const pdesc *q = qd.bytes;
+            id<MTLFunction> vf = fn_by_name(q->vf), pf = fn_by_name(q->pf);
+            id<MTLRenderPipelineState> p = vf && pf ? pdesc_make(dev, q, vf, pf, 0) : nil;
+            [vf release]; [pf release];
+            if (p) { pthread_mutex_lock(&g_warm_lock); if (!g_warm[qd]) g_warm[qd] = p; pthread_mutex_unlock(&g_warm_lock); [p release]; }
+            atomic_fetch_sub(&g_warm_left, 1);
+        } });
+        fprintf(stderr, "d3d: %lu recorded pipelines made in %.1f s\n", (unsigned long)total, CACurrentMediaTime() - t0);
+        [todo release]; [dev release];
+    });
+}
+/* a pipeline not made yet this session: one the warm-up made, else its shaders (from the learned sources, compiled by
+   the system) and its state, recorded for the next run */
+static id<MTLRenderPipelineState> pipeline_make(device *d, pkey *k, NSData *key, const elem *el, int nel, res *vs, res *ps) {
+    load_library(d);
+    vlink link = {0}; if (ps) link = ps->info.link;
+    char vname[48], pname[48]; shader_key tk; vlink tl;
+    if (vs) shader_name(vs, &k->vk, ps, vname, &tk, &tl); else ff_name(&k->ff, &link, 0, vname);
+    if (ps) shader_name(ps, &k->pk, 0, pname, &tk, &tl); else ff_name(&k->ff, &link, 1, pname);
+    pdesc q; pdesc_fill(&q, k, el, nel, vs, vname, pname);
+    NSData *qd = [NSData dataWithBytes:&q length:sizeof q];
+    pthread_mutex_lock(&g_warm_lock); id<MTLRenderPipelineState> p = [g_warm[qd] retain]; pthread_mutex_unlock(&g_warm_lock);
+    if (p) { d->n_warm_hit++; d->pipes[key] = p; [p release]; return p; }
+    id<MTLFunction> vf = vs ? shader_function(d, vs, &k->vk, ps) : ff_function(&k->ff, &link, 0);
+    id<MTLFunction> pf = ps ? shader_function(d, ps, &k->pk, 0) : ff_function(&k->ff, &link, 1);
+    if (!vf || !pf) { [vf release]; [pf release]; d->pipes[key] = [NSNull null]; return nil; }
+    NSError *e = nil;
+    p = pdesc_make(d->dev, &q, vf, pf, &e);
+    [vf release]; [pf release];
     if (!p) {
         static int shown; if (shown++ < 6) fprintf(stderr, "d3d: pipeline failed (vs %u ps %u): %s\n", vs ? vs->sh_id : 0, ps ? ps->sh_id : 0, e.localizedDescription.UTF8String);
         d->pipes[key] = [NSNull null]; return nil;
     }
+    pthread_mutex_lock(&g_warm_lock); if (g_warm && !g_warm[qd]) g_warm[qd] = p; pthread_mutex_unlock(&g_warm_lock);
+    pdesc_record(&q, qd);
     d->pipes[key] = p; [p release];
     return p;
 }
@@ -326,8 +457,15 @@ static id<MTLSamplerState> sampler(device *d, const uint32_t *ss, int levels) {
     uint32_t bc = ss[4];
     uint32_t border = (bc >> 24) < 0x80 ? 0 : (bc & 0xffffff) > 0x808080 ? 2 : 1;
     uint32_t maxmip = ss[9] < (uint32_t)levels ? ss[9] : 0;
+    /* Anisotropic filtering, as a driver's control panel forces it: a mipmapped texture filtered linearly is sampled
+       with up to PE2_ANISO (default 16, 0 = only what the game asks for) samples along the slant, so ground seen at an
+       angle (all of an RTS view) stays sharp instead of blurring with distance. Textures without mipmaps (interface,
+       text) and point-filtered ones are left as the game set them. */
+    static int force = -1; if (force < 0) { const char *e = getenv("PE2_ANISO"); force = e ? atoi(e) : 16; if (force > 16) force = 16; if (force < 0) force = 0; }
+    uint32_t aniso = (ss[6] == 3 || ss[5] == 3) && ss[10] > 1 ? (ss[10] > 16 ? 16 : ss[10]) : 0;
+    if (force > 1 && levels > 1 && ss[6] >= 2 && ss[7] >= 1 && (uint32_t)force > aniso) aniso = force;
     uint64_t k = (ss[1] & 7) | (ss[2] & 7) << 3 | (ss[3] & 7) << 6 | (ss[5] & 3) << 9 | (ss[6] & 3) << 11 | (ss[7] & 3) << 13 |
-                 (uint64_t)(ss[10] & 31) << 15 | (uint64_t)border << 20 | (uint64_t)(maxmip & 15) << 22;
+                 (uint64_t)(aniso & 31) << 15 | (uint64_t)border << 20 | (uint64_t)(maxmip & 15) << 22;
     NSNumber *key = @(k);
     id<MTLSamplerState> s = d->samplers[key];
     if (s) return s;
@@ -336,7 +474,7 @@ static id<MTLSamplerState> sampler(device *d, const uint32_t *ss, int levels) {
     sd.magFilter = ss[5] >= 2 ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
     sd.minFilter = ss[6] >= 2 ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
     sd.mipFilter = ss[7] == 0 ? MTLSamplerMipFilterNotMipmapped : ss[7] == 1 ? MTLSamplerMipFilterNearest : MTLSamplerMipFilterLinear;
-    if ((ss[6] == 3 || ss[5] == 3) && ss[10] > 1) sd.maxAnisotropy = ss[10] > 16 ? 16 : ss[10];
+    if (aniso > 1) sd.maxAnisotropy = aniso;
     sd.borderColor = border == 0 ? MTLSamplerBorderColorTransparentBlack : border == 1 ? MTLSamplerBorderColorOpaqueBlack : MTLSamplerBorderColorOpaqueWhite;
     sd.lodMinClamp = maxmip;
     s = [d->dev newSamplerStateWithDescriptor:sd];
@@ -346,7 +484,7 @@ static id<MTLSamplerState> sampler(device *d, const uint32_t *ss, int levels) {
 }
 
 /* ---------------- transient data ---------------- */
-static uint32_t ring_alloc(device *d, uint32_t size, uint32_t align, void **ptr, id<MTLBuffer> *buf) {
+uint32_t ring_alloc(device *d, uint32_t size, uint32_t align, void **ptr, id<MTLBuffer> *buf) {
     uint32_t off = (d->ring_off + align - 1) & ~(align - 1);
     if (off + size > d->ring[d->ring_idx].length) {
         /* this frame's ring is full: finish the frame's work so far and start the ring over */
@@ -369,8 +507,23 @@ static MTLPrimitiveType mprim(uint32_t prim) {
     switch (prim) { case 1: return MTLPrimitiveTypePoint; case 2: return MTLPrimitiveTypeLine; case 3: return MTLPrimitiveTypeLineStrip; case 5: return MTLPrimitiveTypeTriangleStrip; default: return MTLPrimitiveTypeTriangle; }
 }
 
+/* an indexed draw with no usable index buffer (none set, or one without memory): Windows fails the call
+   (D3DERR_INVALIDCALL); handed to Metal it crashed the driver */
+static uint32_t no_ib(res *ib) {
+    static int said; if (said++ < 5) fprintf(stderr, "d3d: indexed draw without an index buffer (%s) skipped\n", !ib ? "none set" : !ib->bk ? "no backing" : "no Metal buffer");
+    return D3DERR_INVALIDCALL;
+}
+static uint32_t draw_one(device *d, uint32_t prim, uint32_t count, int indexed, uint32_t base, uint32_t min_index, uint32_t num_verts,
+                         uint32_t start, const void *up_vb, uint32_t up_stride, const void *up_ib, uint32_t up_ifmt);
 uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint32_t base, uint32_t min_index, uint32_t num_verts,
                      uint32_t start, const void *up_vb, uint32_t up_stride, const void *up_ib, uint32_t up_ifmt) {
+    double t0 = CACurrentMediaTime();
+    uint32_t r = draw_one(d, prim, count, indexed, base, min_index, num_verts, start, up_vb, up_stride, up_ib, up_ifmt);
+    d->t_draw += CACurrentMediaTime() - t0;
+    return r;
+}
+static uint32_t draw_one(device *d, uint32_t prim, uint32_t count, int indexed, uint32_t base, uint32_t min_index, uint32_t num_verts,
+                         uint32_t start, const void *up_vb, uint32_t up_stride, const void *up_ib, uint32_t up_ifmt) {
     (void)min_index; (void)num_verts;
     if (!count || prim < 1 || prim > 6) return D3D_OK;
     extern uint64_t pe2_frame_no(void);
@@ -398,7 +551,7 @@ uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint
     /* shader keys */
     memset(k.vk.attr_slot, -1, sizeof k.vk.attr_slot);
     int points = prim == 1;
-    k.vk.points = k.pk.points = points;
+    k.vk.points = points; k.pk.points = points ? (d->s.rs[156] ? 2 : 1) : 0;   /* D3DRS_POINTSPRITEENABLE */
     int nrt = 0; for (int i = 0; i < 4; i++) if (d->rt[i]) { k.rtfmt[i] = (uint32_t)d->rt[i]->parent->tex.pixelFormat; nrt = i + 1; }
     k.vk.num_rt = k.pk.num_rt = nrt;
     res *dsr = d->ds && d->ds->w >= d->rt[0]->w && d->ds->h >= d->rt[0]->h ? d->ds : 0;
@@ -444,32 +597,46 @@ uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint
     k.blend[0] = rs[27]; k.blend[1] = rs[19]; k.blend[2] = rs[20]; k.blend[3] = rs[171]; k.blend[4] = rs[206];
     k.blend[5] = rs[207]; k.blend[6] = rs[208]; k.blend[7] = rs[209];
     k.blend[8] = (rs[168] & 0xf) | (rs[190] & 0xf) << 4 | (rs[191] & 0xf) << 8 | (rs[192] & 0xf) << 12;
-    k.blend[9] = points;
+    k.blend[9] = k.pk.points;   /* points, or point sprites: their pixel shaders differ */
+    /* only what the pipeline is made from counts: blend factors with blending off, and the strides and step rates of
+       streams the layout does not read, made a new pipeline (and a new compile) for the same one */
+    if (!k.blend[0]) for (int i = 1; i < 8; i++) k.blend[i] = 0;
+    else if (!k.blend[4]) for (int i = 5; i < 8; i++) k.blend[i] = 0;
+    { uint32_t used = 0; for (int x = 0; x < nel; x++) used |= 1u << (el[x].stream & 15);
+      for (int i = 0; i < 16; i++) if (!(used >> i & 1)) k.strides[i] = k.stepfn[i] = 0; }
     @autoreleasepool {
         begin_pass(d);
         id<MTLRenderPipelineState> p = pipeline(d, &k, el, nel, vs, ps);
         if (trd) fprintf(stderr, "d3d: draw prim %u count %u fvf %#x vs %u ps %u pipeline %s rt %ux%u\n", prim, count, s->fvf, k.vs, k.ps, p ? "ok" : "NONE", d->rt[0] ? d->rt[0]->w : 0, d->rt[0] ? d->rt[0]->h : 0);
         if (!p) return D3D_OK;
-        id<MTLRenderCommandEncoder> e = d->enc;
-        [e setRenderPipelineState:p];
+        id<MTLRenderCommandEncoder> e = d->enc; enc_cache *ec = &d->ec;
+        /* only what differs from the previous draw in this encoder is sent: under Rosetta every Metal call is translated
+           code, and C&C 3 makes 300-700 draws a frame */
+        if (ec->pipe != (void *)p) { [e setRenderPipelineState:p]; ec->pipe = (void *)p; }
         static int nodepth = -1; if (nodepth < 0) nodepth = getenv("PE2_NODEPTH") != 0;
-        [e setDepthStencilState:dsstate(d, dsr != 0 && !nodepth, dsr && dsr->fi->stencil && !nodepth)];
-        [e setStencilReferenceValue:rs[57] & 0xff];
-        float bc[4]; argb(rs[193], bc); [e setBlendColorRed:bc[0] green:bc[1] blue:bc[2] alpha:bc[3]];
-        [e setFrontFacingWinding:MTLWindingClockwise];
-        [e setCullMode:rs[22] == 2 ? MTLCullModeFront : rs[22] == 3 ? MTLCullModeBack : MTLCullModeNone];
-        [e setTriangleFillMode:rs[8] == 2 ? MTLTriangleFillModeLines : MTLTriangleFillModeFill];
+        id<MTLDepthStencilState> dss = dsstate(d, dsr != 0 && !nodepth, dsr && dsr->fi->stencil && !nodepth);
+        if (ec->dss != (void *)dss) { [e setDepthStencilState:dss]; ec->dss = (void *)dss; }
+        uint32_t sref = (rs[57] & 0xff) | 0x100;
+        if (ec->stref != sref) { [e setStencilReferenceValue:rs[57] & 0xff]; ec->stref = sref; }
+        float bc[4]; argb(rs[193], bc);
+        if (memcmp(ec->bc, bc, 16) || !ec->vp_set) { [e setBlendColorRed:bc[0] green:bc[1] blue:bc[2] alpha:bc[3]]; memcpy(ec->bc, bc, 16); }
+        uint32_t cull = (rs[22] == 2 ? MTLCullModeFront : rs[22] == 3 ? MTLCullModeBack : MTLCullModeNone) + 1;
+        if (ec->cull != cull) { [e setCullMode:(MTLCullMode)(cull - 1)]; ec->cull = cull; }
+        uint32_t fill = (rs[8] == 2 ? MTLTriangleFillModeLines : MTLTriangleFillModeFill) + 1;
+        if (ec->fill != fill) { [e setTriangleFillMode:(MTLTriangleFillMode)(fill - 1)]; ec->fill = fill; }
         /* D3DRS_CLIPPING off: D3D9 hardware still rasterizes geometry whose depth leaves [0,1]; Metal would clip it */
-        [e setDepthClipMode:rs[136] ? MTLDepthClipModeClip : MTLDepthClipModeClamp];
+        uint32_t clipm = (rs[136] ? MTLDepthClipModeClip : MTLDepthClipModeClamp) + 1;
+        if (ec->clip != clipm) { [e setDepthClipMode:(MTLDepthClipMode)(clipm - 1)]; ec->clip = clipm; }
         if (drawlog >= 0 && pe2_frame_no() == (uint64_t)drawlog) fprintf(stderr, "clip: rs136 %u\n", rs[136]);
-        float bias = f_of(rs[195]), slope = f_of(rs[175]);
-        [e setDepthBias:bias * (dsr && dsr->fi->mtl == MTLPixelFormatDepth16Unorm ? 65535.0f : 16777215.0f) slopeScale:slope clamp:0];
+        float bias[2] = {f_of(rs[195]) * (dsr && dsr->fi->mtl == MTLPixelFormatDepth16Unorm ? 65535.0f : 16777215.0f), f_of(rs[175])};
+        if (memcmp(ec->bias, bias, 8) || !ec->vp_set) { [e setDepthBias:bias[0] slopeScale:bias[1] clamp:0]; memcpy(ec->bias, bias, 8); }
         uint32_t rtw = d->rt[0]->w, rth = d->rt[0]->h;
         uint32_t vx = s->vp[0], vy = s->vp[1], vw = s->vp[2], vh = s->vp[3];
         if (vx >= rtw) vx = 0; if (vy >= rth) vy = 0;
         if (vx + vw > rtw) vw = rtw - vx; if (vy + vh > rth) vh = rth - vy;
         if (!vw || !vh) return D3D_OK;
-        [e setViewport:(MTLViewport){vx, vy, vw, vh, s->vpz[0], s->vpz[1]}];
+        MTLViewport mvp = {vx, vy, vw, vh, s->vpz[0], s->vpz[1]};
+        if (!ec->vp_set || memcmp(&ec->vp, &mvp, sizeof mvp)) { [e setViewport:mvp]; ec->vp = mvp; ec->vp_set = 1; }
         MTLScissorRect sc = {0, 0, rtw, rth};
         if (rs[174]) {
             int32_t x0 = s->scissor[0] < 0 ? 0 : s->scissor[0], y0 = s->scissor[1] < 0 ? 0 : s->scissor[1];
@@ -477,7 +644,7 @@ uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint
             if (x1 <= x0 || y1 <= y0) return D3D_OK;
             sc = (MTLScissorRect){(NSUInteger)x0, (NSUInteger)y0, (NSUInteger)(x1 - x0), (NSUInteger)(y1 - y0)};
         }
-        [e setScissorRect:sc];
+        if (!ec->sc_set || memcmp(&ec->sc, &sc, sizeof sc)) { [e setScissorRect:sc]; ec->sc = sc; ec->sc_set = 1; }
         /* driver constants */
         drv_t dv; memset(&dv, 0, sizeof dv);
         dv.pixofs[0] = 1.0f / vw; dv.pixofs[1] = -1.0f / vh;
@@ -506,13 +673,23 @@ uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint
             dv.bumpmat[8 + i][0] = f_of(s->tss[i][22]); dv.bumpmat[8 + i][1] = f_of(s->tss[i][23]);
         }
         dv.ffmisc[0] = f_of(rs[154]); dv.ffmisc[1] = rs[29] ? 1.0f : 0.0f;
-        [e setVertexBytes:&dv length:sizeof dv atIndex:3];
-        [e setFragmentBytes:&dv length:sizeof dv atIndex:3];
-        /* constants */
+        _Static_assert(sizeof dv <= sizeof ec->drv, "drv_t grew past the encoder cache");
+        if (ec->drv_n != sizeof dv || memcmp(ec->drv, &dv, sizeof dv)) {
+            [e setVertexBytes:&dv length:sizeof dv atIndex:3];
+            [e setFragmentBytes:&dv length:sizeof dv atIndex:3];
+            memcpy(ec->drv, &dv, sizeof dv); ec->drv_n = sizeof dv;
+        }
+        /* constants: a shader without relative reads gets the registers up to the highest it reads (its own def values
+           are literals in its code); one with them gets all. Sent again only after the program changed constants
+           (d->cgen) or a shader needs more of them. */
         if (vs) {
-            [e setVertexBytes:s->vsf length:sizeof s->vsf atIndex:0];
-            [e setVertexBytes:s->vsi length:sizeof s->vsi atIndex:1];
-            [e setVertexBytes:s->vsb length:sizeof s->vsb atIndex:2];
+            uint32_t n = vs->info.uses_rel_c || vs->info.max_const < 0 || vs->info.max_const >= 255 ? 256 : (uint32_t)vs->info.max_const + 1;
+            if (ec->vkind != 1 || ec->cgen_v != d->cgen || ec->vn < n) {
+                [e setVertexBytes:s->vsf length:16 * n atIndex:0];
+                [e setVertexBytes:s->vsi length:sizeof s->vsi atIndex:1];
+                [e setVertexBytes:s->vsb length:sizeof s->vsb atIndex:2];
+                ec->vkind = 1; ec->cgen_v = d->cgen; ec->vn = n;
+            }
         } else {
             float C[64][4]; memset(C, 0, sizeof C);
             float wv[16], wvp[16]; mat_mul(s->xf[256], s->xf[2], wv); mat_mul(wv, s->xf[3], wvp);
@@ -521,13 +698,20 @@ uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint
             C[8][0] = s->vp[0]; C[8][1] = s->vp[1]; C[8][2] = s->vp[2]; C[8][3] = s->vp[3];
             memcpy(C[10], s->material, 16); argb(rs[139], C[11]); argb(rs[60], C[12]);
             for (int st = 0; st < 8; st++) { const float *m = s->xf[16 + st]; for (int j = 0; j < 4; j++) for (int i = 0; i < 4; i++) C[16 + 4 * st + j][i] = m[i * 4 + j]; }
-            [e setVertexBytes:C length:sizeof C atIndex:0];
-            [e setFragmentBytes:C length:sizeof C atIndex:0];
+            _Static_assert(sizeof C == sizeof ec->ffc, "fixed-function constants and their cache differ");
+            int same = ec->ffc_set && !memcmp(ec->ffc, C, sizeof C);
+            if (!same) memcpy(ec->ffc, C, sizeof C), ec->ffc_set = 1;
+            if (ec->vkind != 2 || !same) { [e setVertexBytes:C length:sizeof C atIndex:0]; ec->vkind = 2; }
+            if (!ps && (ec->fkind != 2 || !same)) { [e setFragmentBytes:C length:sizeof C atIndex:0]; ec->fkind = 2; }
         }
         if (ps) {
-            [e setFragmentBytes:s->psf length:sizeof s->psf atIndex:0];
-            [e setFragmentBytes:s->psi length:sizeof s->psi atIndex:1];
-            [e setFragmentBytes:s->psb length:sizeof s->psb atIndex:2];
+            uint32_t n = ps->info.uses_rel_c || ps->info.max_const < 0 || ps->info.max_const >= 223 ? 224 : (uint32_t)ps->info.max_const + 1;
+            if (ec->fkind != 1 || ec->cgen_f != d->cgen || ec->fn < n) {
+                [e setFragmentBytes:s->psf length:16 * n atIndex:0];
+                [e setFragmentBytes:s->psi length:sizeof s->psi atIndex:1];
+                [e setFragmentBytes:s->psb length:sizeof s->psb atIndex:2];
+                ec->fkind = 1; ec->cgen_f = d->cgen; ec->fn = n;
+            }
         }
         /* textures and samplers */
         uint32_t want = ps ? ps->info.samp_used : 0;
@@ -542,41 +726,55 @@ uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint
             else tx = (k.pk.depth_mask >> i & 1) ? g_dummy[1] : !ps && !t && kind == 2 ? g_white : g_dummy[kind];
             if (!(t && tk == kind) && drawlog >= 0 && pe2_frame_no() == (uint64_t)drawlog)
                 fprintf(stderr, "texmiss: ps %u(%d.%d) s%d wants kind %d, bound %s kind %d fmt %#x\n", ps ? ps->sh_id : 0, ps ? ps->info.major : 0, ps ? ps->info.minor : 0, i, kind, t ? "tex" : "nothing", tk, t ? t->fmt : 0);
-            [e setFragmentTexture:tx atIndex:i];
-            if (k.pk.depth_mask >> i & 1) [e setFragmentSamplerState:g_cmp_sampler atIndex:i];
-            else [e setFragmentSamplerState:sampler(d, s->samp[i], t ? t->levels : 1) atIndex:i];
+            if (t && tk == kind) gpu_use(d, t);
+            if (ec->ftex[i] != (void *)tx) { [e setFragmentTexture:tx atIndex:i]; ec->ftex[i] = (void *)tx; }
+            id<MTLSamplerState> sm = (k.pk.depth_mask >> i & 1) ? g_cmp_sampler : sampler(d, s->samp[i], t ? t->levels : 1);
+            if (ec->fsmp[i] != (void *)sm) { [e setFragmentSamplerState:sm atIndex:i]; ec->fsmp[i] = (void *)sm; }
         }
         if (vs) for (int i = 0; i < 4; i++) if (vs->info.samp_used >> i & 1) {
-            res *t = R(s->tex[16 + i]);
-            [e setVertexTexture:t && t->kind == K_TEX ? t->view : g_dummy[2] atIndex:i];
-            [e setVertexSamplerState:sampler(d, s->samp[16 + i], t ? t->levels : 1) atIndex:i];
+            res *t = R(s->tex[16 + i]); gpu_use(d, t);
+            id<MTLTexture> tx = t && t->kind == K_TEX ? t->view : g_dummy[2];
+            if (ec->vtex[i] != (void *)tx) { [e setVertexTexture:tx atIndex:i]; ec->vtex[i] = (void *)tx; }
+            id<MTLSamplerState> sm = sampler(d, s->samp[16 + i], t ? t->levels : 1);
+            if (ec->vsmp[i] != (void *)sm) { [e setVertexSamplerState:sm atIndex:i]; ec->vsmp[i] = (void *)sm; }
         }
         static const float def_attr[4] = {0, 0, 0, 1};      /* D3D reads (0,0,0,1) for inputs a layout lacks */
-        [e setVertexBytes:def_attr length:16 atIndex:ATTR_DEFAULT_BUFFER];
+        if (!ec->def_set) { [e setVertexBytes:def_attr length:16 atIndex:ATTR_DEFAULT_BUFFER]; ec->def_set = 1; }
         /* vertex streams */
         uint32_t nv = vcount(prim, count);
         if (up_vb) {
             uint32_t span = indexed ? (min_index + num_verts) * up_stride : nv * up_stride;
             void *dst; id<MTLBuffer> rb; uint32_t off = ring_alloc(d, span ? span : 4, 16, &dst, &rb);
             memcpy(dst, up_vb, span);
-            [e setVertexBuffer:rb offset:off atIndex:16];
+            if (ec->vb[0] != (void *)rb) { [e setVertexBuffer:rb offset:off atIndex:16]; ec->vb[0] = (void *)rb; ec->vboff[0] = off; }
+            else if (ec->vboff[0] != off) { [e setVertexBufferOffset:off atIndex:16]; ec->vboff[0] = off; }
         } else {
             for (int i = 0; i < 16; i++) {
                 int used = 0; for (int x = 0; x < nel; x++) if (el[x].stream == i) used = 1;
                 if (!used) continue;
                 res *b = R(s->stream[i]);
-                if (!b) { [e setVertexBuffer:g_dev->ring[0] offset:0 atIndex:16 + i]; continue; }
-                b->bk->last_use = d->submit;
-                [e setVertexBuffer:b->bk->buf offset:s->stream_off[i] atIndex:16 + i];
+                id<MTLBuffer> vbuf = b && b->bk ? b->bk->buf : g_dev->ring[0];   /* none, or released and freed: a harmless buffer */
+                uint32_t vo = b && b->bk ? s->stream_off[i] : 0;
+                if (b && b->bk) b->bk->last_use = d->submit;
+                if (ec->vb[i] != (void *)vbuf) { [e setVertexBuffer:vbuf offset:vo atIndex:16 + i]; ec->vb[i] = (void *)vbuf; ec->vboff[i] = vo; }
+                else if (ec->vboff[i] != vo) { [e setVertexBufferOffset:vo atIndex:16 + i]; ec->vboff[i] = vo; }
             }
         }
         d->draws++;
+        /* PE2_SKIP_SHADER=vs_<hash>,ps_<hash>,...: drop draws that use one of those shaders (diagnostic: which effect
+           makes an artifact; the names are the draw log's vsname/psname) */
+        { static const char *sk = (const char *)-1; if (sk == (const char *)-1) sk = getenv("PE2_SKIP_SHADER");
+          if (sk) { char nm[24]; if (vs) { snprintf(nm, sizeof nm, "vs_%016llx", fnv64(vs->code, 4 * vs->ncode)); if (strstr(sk, nm)) return D3D_OK; }
+                    if (ps) { snprintf(nm, sizeof nm, "ps_%016llx", fnv64(ps->code, 4 * ps->ncode)); if (strstr(sk, nm)) return D3D_OK; } } }
         /* PE2_SKIP_TEX=WxH: drop draws whose texture 0 has that size (diagnostic: which draws make an artifact) */
-        if (getenv("PE2_SKIP_TEX") && R(s->tex[0])) { char sz[32]; snprintf(sz, sizeof sz, "%ux%u", R(s->tex[0])->w, R(s->tex[0])->h); if (!strcmp(sz, getenv("PE2_SKIP_TEX"))) return D3D_OK; }
+        static const char *skip_tex = (const char *)-1, *log_tex = (const char *)-1;
+        if (skip_tex == (const char *)-1) { skip_tex = getenv("PE2_SKIP_TEX"); log_tex = getenv("PE2_DRAWLOG_TEX"); }
+        if (skip_tex && R(s->tex[0])) { char sz[32]; snprintf(sz, sizeof sz, "%ux%u", R(s->tex[0])->w, R(s->tex[0])->h); if (!strcmp(sz, skip_tex)) return D3D_OK; }
         /* PE2_DRAWLOG_TEX=WxH: log the first 3 draws whose texture 0 has that size, whatever the frame */
         static int texlog_left = 3; int texlog = 0;
-        if (getenv("PE2_DRAWLOG_TEX") && texlog_left > 0 && R(s->tex[0])) { char sz[32]; snprintf(sz, sizeof sz, "%ux%u", R(s->tex[0])->w, R(s->tex[0])->h); if (!strcmp(sz, getenv("PE2_DRAWLOG_TEX"))) { texlog = 1; texlog_left--; } }
-        if (texlog || (drawlog >= 0 && pe2_frame_no() == (uint64_t)drawlog)) {
+        if (log_tex && texlog_left > 0 && R(s->tex[0])) { char sz[32]; snprintf(sz, sizeof sz, "%ux%u", R(s->tex[0])->w, R(s->tex[0])->h); if (!strcmp(sz, log_tex)) { texlog = 1; texlog_left--; } }
+        extern uint64_t pe2_drawlog_until;
+        if (texlog || (drawlog >= 0 && pe2_frame_no() == (uint64_t)drawlog) || pe2_frame_no() < pe2_drawlog_until) {
             fprintf(stderr, "draw %llu: vs %u ps %u(%d.%d) prim %u n %u idx %d up %d | rt0 %ux%u fmt %#x ds %s | blend %u %u/%u zen %u zw %u zf %u cull %u at %u/%u fog %u | vp %u,%u %ux%u | tex",
                     d->draws, k.vs, k.ps, ps ? ps->info.major : 0, ps ? ps->info.minor : 0, prim, count, indexed, up_vb != 0,
                     d->rt[0]->w, d->rt[0]->h, d->rt[0]->fmt, dsr ? "yes" : "no", rs[27], rs[19], rs[20], rs[7], rs[14], rs[23], rs[22], rs[15], rs[24], rs[28],
@@ -592,10 +790,10 @@ uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint
             fprintf(stderr, " | sc %u [%d,%d,%d,%d] cwm %#x srgb %u", rs[174], s->scissor[0], s->scissor[1], s->scissor[2], s->scissor[3], rs[168], rs[194]);
             fprintf(stderr, " | c4 %.3g %.3g %.3g %.3g", s->vsf[4][0], s->vsf[4][1], s->vsf[4][2], s->vsf[4][3]);
             for (int ci = 5; ci <= 10; ci++) fprintf(stderr, " c%d %.3g %.3g %.3g %.3g", ci, s->vsf[ci][0], s->vsf[ci][1], s->vsf[ci][2], s->vsf[ci][3]);
-            { res *vb0 = R(s->stream[0]); if (vb0 && !up_vb && s->stream_stride[0] == 16) { int16_t *sh = (int16_t *)(vb0->bk->mem + s->stream_off[0] + base * 16); uint8_t *ub = (uint8_t *)sh; fprintf(stderr, " | raw %d %d %d %d col %02x%02x%02x%02x tc %d %d", sh[0], sh[1], sh[2], sh[3], ub[8], ub[9], ub[10], ub[11], sh[6], sh[7]); } }
+            { res *vb0 = R(s->stream[0]); if (vb0 && vb0->bk && !up_vb && s->stream_stride[0] == 16) { int16_t *sh = (int16_t *)(vb0->bk->mem + s->stream_off[0] + base * 16); uint8_t *ub = (uint8_t *)sh; fprintf(stderr, " | raw %d %d %d %d col %02x%02x%02x%02x tc %d %d", sh[0], sh[1], sh[2], sh[3], ub[8], ub[9], ub[10], ub[11], sh[6], sh[7]); } }
             /* first vertex of stream 0 as floats, and the declaration */
             res *vb = R(s->stream[0]);
-            if (vb && !up_vb) { float *v = (float *)(vb->bk->mem + s->stream_off[0] + (indexed ? base : base) * s->stream_stride[0]); fprintf(stderr, " | v0 %.4g %.4g %.4g %.4g stride %u", v[0], v[1], v[2], v[3], s->stream_stride[0]); }
+            if (vb && vb->bk && !up_vb) { float *v = (float *)(vb->bk->mem + s->stream_off[0] + (indexed ? base : base) * s->stream_stride[0]); fprintf(stderr, " | v0 %.4g %.4g %.4g %.4g stride %u", v[0], v[1], v[2], v[3], s->stream_stride[0]); }
             for (int x = 0; x < nel; x++) fprintf(stderr, " [s%u o%u t%u u%u.%u]", el[x].stream, el[x].offset, el[x].type, el[x].usage, el[x].index);
             fprintf(stderr, "\n");
         }
@@ -606,7 +804,7 @@ uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint
             const uint8_t *src = 0; int i16 = 1;
             if (indexed) {
                 if (up_ib) { src = up_ib; i16 = up_ifmt == 101; }
-                else { res *ib = R(s->indices); if (!ib) return D3D_OK; src = ib->bk->mem; i16 = ib->fmt == 101; src += start * (i16 ? 2 : 4); }
+                else { res *ib = R(s->indices); if (!ib || !ib->bk || !ib->bk->mem) return no_ib(ib); src = ib->bk->mem; i16 = ib->fmt == 101; src += start * (i16 ? 2 : 4); }
             }
             for (uint32_t t = 0; t < tris; t++) {
                 uint32_t v[3] = {0, t + 1, t + 2};
@@ -627,11 +825,12 @@ uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint
         if (up_ib) {
             i16 = up_ifmt == 101; void *dst; ioff = ring_alloc(d, nv * (i16 ? 2 : 4), 4, &dst, &ibuf); memcpy(dst, up_ib, nv * (i16 ? 2 : 4));
         } else {
-            res *ib = R(s->indices); if (!ib) return D3D_OK;
+            res *ib = R(s->indices); if (!ib || !ib->bk || !ib->bk->buf) return no_ib(ib);
             i16 = ib->fmt == 101; ib->bk->last_use = d->submit;
             ibuf = ib->bk->buf; ioff = start * (i16 ? 2 : 4);
             if (ioff & 3) { void *dst; ioff = ring_alloc(d, nv * 2, 4, &dst, &ibuf); memcpy(dst, ib->bk->mem + start * 2, nv * 2); }
         }
+        if (!ibuf) return no_ib(0);
         [e drawIndexedPrimitives:mp indexCount:nv indexType:i16 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32 indexBuffer:ibuf indexBufferOffset:ioff
                    instanceCount:inst baseVertex:up_ib ? 0 : base baseInstance:0];
     }

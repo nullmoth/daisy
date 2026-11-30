@@ -7,7 +7,10 @@
 /* the primary screen's size in points. [NSScreen mainScreen] is main-thread only and is nil while the app is still
    launching, which gave Windows programs a 0 x 0 screen on their own thread (ScummVM failed 1 start in 3).
    CoreGraphics answers from any thread. */
-static inline CGSize w64_screen(void) { return CGDisplayBounds(CGMainDisplayID()).size; }
+/* the screen as a program sees it: in exclusive fullscreen (w64_fullscreen) the display has the mode's size, as when
+   Windows switches the display mode; otherwise the Mac display's size in points */
+static int g_w64_mw, g_w64_mh;
+static inline CGSize w64_screen(void) { if (g_w64_mw > 0 && g_w64_mh > 0) return CGSizeMake(g_w64_mw, g_w64_mh); return CGDisplayBounds(CGMainDisplayID()).size; }
 #endif
 #ifdef DAISY_W32
 #include "w32.h"
