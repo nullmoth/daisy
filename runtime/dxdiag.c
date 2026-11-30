@@ -42,8 +42,8 @@ COM(IDxDiagContainer, GetProp, 3) {
     else if (!strcmp(n, "szDirectXVersionLetter")) { *(uint16_t *)v = 8; *(uint32_t *)(v + 8) = bstr("c"); }
     else if (!strcmp(n, "szDirectXVersionEnglish")) { *(uint16_t *)v = 8; *(uint32_t *)(v + 8) = bstr("4.09.0000.0904"); }
     else if (!strcmp(n, "bIsD3DDebugRuntime")) { *(uint16_t *)v = 11; }
-    else if (!strcmp(n, "szDisplayMemoryEnglish")) { *(uint16_t *)v = 8; *(uint32_t *)(v + 8) = bstr("256.0 MB"); }
-    else if (!strcmp(n, "szDescription")) { *(uint16_t *)v = 8; *(uint32_t *)(v + 8) = bstr("NVIDIA GeForce 7800 GTX"); }
+    else if (!strcmp(n, "szDisplayMemoryEnglish")) { *(uint16_t *)v = 8; *(uint32_t *)(v + 8) = bstr("768.0 MB"); }
+    else if (!strcmp(n, "szDescription")) { *(uint16_t *)v = 8; *(uint32_t *)(v + 8) = bstr("NVIDIA GeForce 8800 GTX"); }
     else r = 0x80070057;
     if (getenv("PE2_TRACE")) fprintf(stderr, "pe2: DxDiag prop %s -> %s\n", n, r ? "missing" : "ok");
     free(n); return r;

@@ -9,7 +9,7 @@ typedef struct {
     uint16_t depth_mask;     /* samplers bound to depth textures (shadow compare) */
     uint16_t proj_mask;      /* ps1.x: D3DTTFF_PROJECTED per stage */
     uint8_t num_rt;          /* fixed-function only; shader outputs follow the shader's own oC# writes */
-    uint8_t points;          /* drawing a point list */
+    uint8_t points;          /* drawing a point list: 1 points, 2 point sprites (D3DRS_POINTSPRITEENABLE) */
     char fname[32];          /* entry point (default vs_main / ps_main); the precompiled library uses vs_<hash> */
 } shader_key;
 /* Fixed Metal vertex attribute slot for a declaration usage/index, so a vertex shader compiles once for every

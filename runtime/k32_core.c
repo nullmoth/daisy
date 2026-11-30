@@ -77,7 +77,7 @@ NATIVE(kernel32, VirtualFree, 3) {
     }
     pthread_mutex_unlock(&g_vl);
     uint32_t s = a[0] & ~0xfffu, n = (a[1] + (a[0] & 0xfff) + 0xfff) & ~0xfffu;   /* MEM_DECOMMIT: zero it */
-    mmap(P(s), n, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_ANON | MAP_PRIVATE, -1, 0);
+    pages_zero(s, n);
     return 1;
 }
 NATIVE(kernel32, VirtualProtect, 4) { if (a[3]) *(uint32_t *)P(a[3]) = 4; return 1; }
@@ -416,7 +416,8 @@ static uint32_t modfilename(uint32_t h, char *out, uint32_t cap) {
     const char *n = pe2_module_name(h ? h : pe2_exe_base);
     if (!n) { set_last_error(126); return 0; }
     char tmp[300]; int k = snprintf(tmp, sizeof tmp, "%s\\%s", pe2_gamedir_win, n);
-    if (strcasecmp(n + strlen(n) - 4, ".exe") && strcasecmp(n + strlen(n) - 4, ".dll")) k = snprintf(tmp, sizeof tmp, "C:\\WINDOWS\\system32\\%s", n);
+    if ((h ? h : pe2_exe_base) == pe2_exe_base) k = snprintf(tmp, sizeof tmp, "%s", pe2_program_path_win());   /* any extension (cnc3game.dat) */
+    else if (strcasecmp(n + strlen(n) - 4, ".exe") && strcasecmp(n + strlen(n) - 4, ".dll")) k = snprintf(tmp, sizeof tmp, "C:\\WINDOWS\\system32\\%s", n);
     if (!cap) return 0;
     snprintf(out, cap, "%s", tmp);
     return (uint32_t)k < cap ? (uint32_t)k : cap;

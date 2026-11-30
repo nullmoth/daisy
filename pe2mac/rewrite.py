@@ -35,7 +35,7 @@ JCC = {'je', 'jne', 'ja', 'jae', 'jb', 'jbe', 'jg', 'jge', 'jl', 'jle', 'jo', 'j
 # Instructions that do not exist in 64-bit mode or change the meaning of rcx/rsp upper halves. Reaching one is an
 # error the rewriter reports by name instead of emitting something subtly wrong.
 UNSUPPORTED = {'aaa', 'aas', 'daa', 'das', 'aam', 'aad', 'bound', 'into', 'lds', 'les', 'arpl', 'salc',
-               'jcxz', 'pushaw', 'popaw', 'in', 'out', 'insb', 'insd',
+               'pushaw', 'popaw', 'in', 'out', 'insb', 'insd',
                'outsb', 'outsd', 'sysenter', 'retf', 'iretd', 'lcall', 'ljmp'}
 LOOPS = {'loop', 'loope', 'loopne'}
 
@@ -53,7 +53,7 @@ _SIZE_RE = __import__('re').compile(r'\b(xmmword|qword|dword) ptr')
 def flow_mn(m):
     """The mnemonic of a branch without the prefixes that do not change it: 'repz ret' (the AMD two-byte return
     that compilers emit after a jump target) and MPX 'bnd' are plain ret/jmp/call/jcc."""
-    for p in ('repz ', 'rep ', 'bnd '):
+    for p in ('repz ', 'rep ', 'bnd ', 'notrack '):
         if m.startswith(p) and m[len(p):].split(' ')[0] in {'ret', 'jmp', 'call'} | JCC:
             return m[len(p):]
     return m
@@ -92,6 +92,9 @@ class PE:
             chars = struct.unpack_from('<I', b, s + 36)[0]
             self.sections.append((name, va, vsize, rsize, rptr, chars))
         self.relocs = self._relocs()
+        # a program linked without relocations (/FIXED, the usual for an .exe at 0x400000) names none of its code
+        # pointers; the rewriter then finds them by their values (Rewriter.discover_unrelocated)
+        self.unrelocated = not self.relocs and not self.dirs[5][0]
         self.exports = self._exports()
         self.orig_base = self.base
         if newbase is not None and newbase != self.base:
@@ -234,7 +237,7 @@ class Rewriter:
                     self.why = 'unsupported'; return None
                 new[rva] = insn
                 m = flow_mn(insn.mnemonic)
-                if m in JCC or m in ('jecxz', 'jmp', 'call') or m in LOOPS:
+                if m in JCC or m in ('jecxz', 'jcxz', 'jmp', 'call') or m in LOOPS:
                     op = insn.operands[0]
                     if op.type == X.X86_OP_IMM and op.imm - pe.base in self.import_targets:
                         pass                                   # an import stub: bound by name, there is nothing to decode
@@ -247,7 +250,7 @@ class Rewriter:
                             self.pending_calls.add(op.imm - pe.base)
                         else:
                             work.append(op.imm - pe.base)
-                if m in ('ret', 'jmp', 'int3', 'hlt', 'ud2') or m in UNSUPPORTED:
+                if m in ('ret', 'jmp', 'int3', 'hlt', 'ud2', 'ud0', 'ud1') or m in UNSUPPORTED:
                     break
                 rva += insn.size
         return new
@@ -353,6 +356,125 @@ class Rewriter:
                         self.data_targets.add((op.mem.disp & 0xffffffff) - pe.base)
         self.stats = dict(instructions=len(self.insns), entries=len(self.entries), reloc_starts_kept=kept,
                           reloc_starts_dropped=dropped)
+        if pe.unrelocated:
+            self.stats['guessed_starts'] = self.discover_unrelocated()
+            self.stats['instructions'], self.stats['entries'] = len(self.insns), len(self.entries)
+
+    def pointer_targets(self):
+        """For an image without relocations: the code addresses its bytes hold. Aligned words outside the code
+        (vtables, callback and C runtime init tables), aligned words in the code no instruction covers (switch tables
+        after a function), 32-bit immediates of decoded instructions (push offset func, mov [x], offset func), and
+        the entries of a table the code indexes by an absolute address (jmp [eax*4 + table]). Instructions are read
+        once: each call adds what the code decoded since the last one holds."""
+        pe = self.pe
+        if not hasattr(self, '_ptr'):
+            self._ptr, self._ptr_seen, self._sure = set(), set(), set()
+            self._code = [(va, va + rs) for _, va, vs, rs, _, ch in pe.sections if ch & 0x20000000]
+            for _, va, vs, rs, rp, ch in pe.sections:
+                if ch & 0x20000000: continue
+                for r in range(va, va + min(rs, vs or rs) - 3, 4):
+                    v = pe.u32(r)
+                    if v and self._in_code(v): self._ptr.add(v - pe.base)
+        out = set(self._ptr)
+        for _, va, vs, rs, rp, ch in pe.sections:      # words in the code: only where no instruction is known
+            if not ch & 0x20000000: continue
+            for r in range(va, va + min(rs, vs or rs) - 3, 4):
+                if r in self.insns or r in self.covered or r + 1 in self.insns or r + 2 in self.insns or r + 3 in self.insns: continue
+                v = pe.u32(r)
+                if v and self._in_code(v): out.add(v - pe.base)
+        for r in [r for r in self.insns if r not in self._ptr_seen]:
+            self._ptr_seen.add(r)
+            for op in self.insns[r].operands:
+                if op.type == X.X86_OP_IMM and op.size == 4 and self._in_code(op.imm & 0xffffffff):
+                    self._ptr.add((op.imm & 0xffffffff) - pe.base)
+                elif op.type == X.X86_OP_MEM and op.mem.index and not op.mem.base and op.mem.scale == 4 \
+                        and self._in_code(op.mem.disp & 0xffffffff) and self.insns[r].mnemonic != 'lea':
+                    t = (op.mem.disp & 0xffffffff) - pe.base
+                    n = self.switch_bound(r, op.mem.index) if flow_mn(self.insns[r].mnemonic) == 'jmp' else None
+                    if n:      # a switch: "cmp idx, N-1; ja default" bounds its table, whose entries are surely code
+                        for k in range(n):
+                            v = pe.u32(t + 4 * k)
+                            if v and self._in_code(v): self._sure.add(v - pe.base)
+                        continue
+                    for k in range(1024):    # unbounded: the words up to the first that is not a code address
+                        v = pe.u32(t + 4 * k)
+                        if not v or not self._in_code(v) or t + 4 * k in self.insns: break
+                        self._ptr.add(v - pe.base)
+        return out | self._ptr
+
+    def switch_bound(self, r, index):
+        """The number of entries of the table a switch jump at r indexes by register index: the nearest compare of
+        that register with a constant before it ("cmp edx, 9; ja default" -> 10), or None."""
+        src = None                       # unoptimized code: "cmp [ebp-x], N; ja; mov eax, [ebp-x]; jmp [eax*4+t]"
+        memkey = lambda o: (o.mem.base, o.mem.index, o.mem.scale, o.mem.disp, o.size)
+        for d in range(1, 40):
+            ins = self.insns.get(r - d)
+            if ins is None or r - d + ins.size > r: continue
+            ops = ins.operands
+            if ins.mnemonic == 'mov' and src is None and len(ops) == 2 and ops[0].type == X.X86_OP_REG and ops[0].reg == index \
+                    and ops[1].type == X.X86_OP_MEM:
+                src = memkey(ops[1]); continue
+            if ins.mnemonic == 'cmp' and len(ops) == 2 and ops[1].type == X.X86_OP_IMM and 0 <= ops[1].imm < 4096 and (
+                    (ops[0].type == X.X86_OP_REG and ops[0].reg == index) or (ops[0].type == X.X86_OP_MEM and src == memkey(ops[0]))):
+                return ops[1].imm + 1
+            if flow_mn(ins.mnemonic) in ('jmp', 'ret', 'call'): return None    # past the code that leads here
+        return None
+
+    def _in_code(self, v):
+        v = (v - self.pe.base) & 0xffffffff
+        for a, b in self._code:
+            if a <= v < b: return True
+        return False
+
+    def discover_unrelocated(self):
+        """Code found through guessed pointers (pointer_targets). A guess is only a start for decoding, judged like a
+        relocation target (speculatively), never a change to the program's data: these words are not patched, so a
+        value that only looks like an address stays as it was, and a branch through a real one is mapped by the
+        loader's address map (pe2_fix_target). New code holds new pointers, so rounds repeat until nothing is new."""
+        pe, kept, tried, dropped, rnd = self.pe, 0, set(), [], 0
+        def attempt(cands):
+            nonlocal kept
+            acc, rej = 0, []
+            for c in cands:
+                if c in self.insns:
+                    self.entries.add(c); continue
+                # a start inside an instruction another guess decoded is still judged on its own: that decode may be
+                # the guess that was wrong (streams may overlap, see decode_from)
+                new = self.decode_from(c, speculative=True)
+                if new is None:
+                    rej.append(c); continue
+                self.commit(new); self.entries.add(c); kept += 1; acc += 1
+            while self.pending_calls:                      # direct callees of accepted code are real code
+                todo = sorted(self.pending_calls - set(self.insns)); self.pending_calls = set()
+                for c in todo:
+                    self.commit(self.decode_from(c)); self.entries.add(c)
+            return acc, rej
+        while True:
+            # switch-table targets are code without guessing: decoded the trusted way first
+            sure = sorted(c for c in getattr(self, '_sure', ()) if c not in self.insns and pe.is_exec(c))
+            for c in sure:
+                self.commit(self.decode_from(c)); self.entries.add(c)
+            for c in getattr(self, '_sure', ()): self.entries.add(c)
+            if sure:
+                while self.pending_calls:
+                    todo = sorted(self.pending_calls - set(self.insns)); self.pending_calls = set()
+                    for c in todo: self.commit(self.decode_from(c)); self.entries.add(c)
+                print(f'  switch targets: {len(sure)} decoded, {len(self.insns)} instructions', file=sys.stderr, flush=True)
+            # new guesses, each tried once, until the code they add holds no new ones
+            new_t = sorted(c for c in self.pointer_targets() - tried
+                           if pe.is_exec(c) and not pe.is_string_literal(c) and c not in self.data_targets)
+            if not new_t and any(c not in self.insns and pe.is_exec(c) for c in self._sure):
+                continue                                   # switch targets found by the last scan come first
+            if new_t:
+                tried.update(new_t); acc, rej = attempt(new_t); dropped += rej; rnd += 1
+                print(f'  guess round {rnd}: {len(new_t)} new, {acc} kept, {len(self.insns)} instructions', file=sys.stderr, flush=True)
+                continue
+            # then the refused ones once more: their path may now merge into code found since
+            acc, dropped = attempt(dropped); rnd += 1
+            print(f'  guess retry {rnd}: {acc} kept, {len(dropped)} refused, {len(self.insns)} instructions', file=sys.stderr, flush=True)
+            if not acc:
+                break
+        return kept
 
     def keep_original(self, t):
         """an address that stays the original one wherever the program holds it (code immediates and data alike, so
@@ -417,10 +539,16 @@ class Rewriter:
         if m in UNSUPPORTED:
             self.problems[f'unsupported:{m}'].append(rva)
             return ['ud2']
-        if m in ('int3', 'hlt', 'int', 'ud2', 'int1', 'icebp', 'into'):
+        if m in ('int3', 'hlt', 'int', 'ud2', 'ud0', 'ud1', 'int1', 'icebp', 'into'):
             return ['ud2']
         if m.startswith('bnd '):
             m = m[4:]                          # the MPX prefix on a branch changes nothing without MPX
+        if m == 'jcxz' and ops[0].type == X.X86_OP_IMM and ops[0].imm - self.pe.base in self.insns:   # its 0x67 prefix is not addressing
+            # jump if cx (the low 16 bits) is 0, flags untouched: no 64-bit form, so test a zero-extended copy with
+            # jecxz and put rcx back on both paths (mov, movzx and jecxz change no flags)
+            k = self.L(rva) + '_cz'
+            return ['mov r11, rcx', 'movzx ecx, cx', f'jecxz {k}', 'mov rcx, r11', f'jmp {self.L(nxt)}',
+                    f'{k}:', 'mov rcx, r11', f'jmp {self.L(ops[0].imm - self.pe.base)}']
         if insn.prefix[3] == 0x67:
             raise ValueError('16-bit addressing')  # no 32-bit program addresses memory this way; bytes of data
         if any(op.type == X.X86_OP_MEM and op.mem.segment == X.X86_REG_FS for op in ops) and \
@@ -430,11 +558,16 @@ class Rewriter:
             return ['ud2']                     # far transfer through a 16:32 pointer: never real code here
         if insn.prefix[0] in (0xf0,) and m in ('push', 'pop', 'call', 'jmp', 'ret'):
             raise ValueError('lock on control flow')
-        if (m in JCC or m in ('jecxz', 'jmp', 'call') or m in LOOPS) and ops[0].type == X.X86_OP_IMM \
+        if (m in JCC or m in ('jecxz', 'jcxz', 'jmp', 'call') or m in LOOPS) and ops[0].type == X.X86_OP_IMM \
                 and ops[0].imm - self.pe.base not in self.insns:
             # only reachable through bytes that were never real code (data decoded after a no-return call)
             return ['ud2']
-        if m in JCC or m == 'jecxz' or (m == 'jmp' and ops[0].type == X.X86_OP_IMM):
+        if m == 'jecxz':
+            # only a short (8-bit) form exists, and the rewritten code between it and its target may be far longer:
+            # it reaches a local label, which jumps anywhere
+            k = self.L(rva) + '_cz'
+            return [f'jecxz {k}', f'jmp {self.L(nxt)}', f'{k}:', f'jmp {self.L(ops[0].imm - self.pe.base)}']
+        if m in JCC or (m == 'jmp' and ops[0].type == X.X86_OP_IMM):
             return [f'{m} {self.L(ops[0].imm - self.pe.base)}']
         if m == 'call':
             if ops[0].type == X.X86_OP_IMM:
@@ -459,9 +592,10 @@ class Rewriter:
             return ['mov r11d, dword ptr [esp]', 'lea esp, [esp + 4]', f'mov {self.operand(ops[0])}, r11d']
         if m in LOOPS:
             # in 64-bit mode loop counts in rcx; keep it to ecx: decrement without touching flags, then branch
-            t = self.L(ops[0].imm - self.pe.base); out = ['lea ecx, [ecx - 1]', f'jecxz {self.L(nxt)}']
+            t = self.L(ops[0].imm - self.pe.base); k = self.L(rva) + '_lz'
+            out = ['lea ecx, [ecx - 1]', f'jecxz {k}']   # the same short reach: a local label, then the way on
             out.append(f'jmp {t}' if m == 'loop' else f'{"je" if m == "loope" else "jne"} {t}')
-            return out
+            return out + [f'{k}:', f'jmp {self.L(nxt)}']
         if m == 'pushal':
             return ['mov r11d, esp', 'lea esp, [esp - 32]', 'mov dword ptr [esp + 28], eax', 'mov dword ptr [esp + 24], ecx',
                     'mov dword ptr [esp + 20], edx', 'mov dword ptr [esp + 16], ebx', 'mov dword ptr [esp + 12], r11d',
@@ -473,7 +607,7 @@ class Rewriter:
         if m == 'enter':
             if ops[1].imm != 0:
                 raise ValueError('enter with nesting level')
-            return ['mov r11d, ebp', 'lea esp, [esp - 4]', 'mov dword ptr [esp], r11d', 'mov ebp, esp', f'lea esp, [esp - {ops[0].imm}]']
+            return ['mov r11d, ebp', 'lea esp, [esp - 4]', 'mov dword ptr [esp], r11d', 'mov ebp, esp', f'lea esp, [esp - {ops[0].imm & 0xffff}]']   # an unsigned 16-bit size
         if m == 'leave':
             return ['mov esp, ebp', 'mov ebp, dword ptr [esp]', 'lea esp, [esp + 4]']
         if m == 'pushfd':
@@ -518,7 +652,7 @@ class Rewriter:
             for ln in lines:
                 w(f'    {ln}\n')
             # fall-through must reach the instruction at nxt; with overlapping streams that may not be the next label
-            falls = flow_mn(insn.mnemonic) not in ('ret', 'jmp', 'int3', 'hlt', 'ud2') and insn.mnemonic not in UNSUPPORTED
+            falls = flow_mn(insn.mnemonic) not in ('ret', 'jmp', 'int3', 'hlt', 'ud2', 'ud0', 'ud1') and insn.mnemonic not in UNSUPPORTED
             if falls:
                 following = order[i + 1] if i + 1 < len(order) else None
                 if nxt not in self.insns:

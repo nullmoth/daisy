@@ -277,7 +277,7 @@ static void dump_pkt(const char *what, uint32_t fd, const uint8_t *b, int n) {
     for (int i = 0; i < k; i++) asc[i] = b[i] >= 32 && b[i] < 127 ? b[i] : '.'; asc[k] = 0;
     fprintf(stderr, "sock: %s fd %u %d bytes %s |%s|\n", what, fd, n, hex, asc);
 }
-BOTH(20, sendto, 6, { dump_pkt("send", a[0], P(a[1]), a[2]); struct sockaddr_storage s; socklen_t l = sa_in(a[4], a[5], &s); ssize_t r = sendto(a[0], P(a[1]), a[2], a[3], a[4] ? (struct sockaddr *)&s : 0, a[4] ? l : 0); if (r < 0) { wsa_err(); return 0xffffffff; } return r; })
+BOTH(20, sendto, 6, { dump_pkt("send", a[0], P(a[1]), a[2]); struct sockaddr_storage s; socklen_t l = sa_in(a[4], a[5], &s); ssize_t r = sendto(a[0], P(a[1]), a[2], a[3], a[4] ? (struct sockaddr *)&s : 0, a[4] ? l : 0); if (r < 0) { if (getenv("PE2_TRACE_SOCK")) fprintf(stderr, "sock: sendto failed: %s\n", strerror(errno)); wsa_err(); return 0xffffffff; } return r; })
 BOTH(22, shutdown, 2, { return shutdown(a[0], a[1]) ? (wsa_err(), 0xffffffff) : 0; })
 BOTH(21, setsockopt, 5, {
     int lvl = a[1], opt = a[2];
@@ -328,11 +328,14 @@ static int is_local(const char *name) { char h[256]; gethostname(h, sizeof h); c
 static int local_addrs(uint32_t *out, int cap) {
     struct ifaddrs *ifs, *i; int n = 0;
     if (getifaddrs(&ifs)) return 0;
-    for (i = ifs; i && n < cap; i = i->ifa_next)       /* real interfaces first, loopback last */
-        if (i->ifa_addr && i->ifa_addr->sa_family == AF_INET && (i->ifa_flags & IFF_UP) && !(i->ifa_flags & IFF_LOOPBACK))
+    /* the machine's own addresses, as Windows resolves its own name: the real interfaces, and loopback only when there is
+       none. Listed with them, 127.0.0.1 could be the one a game picks for LAN play (C&C 3 sorts the list and takes the
+       first), and the game then announced itself on loopback only: no other machine saw it */
+    for (i = ifs; i && n < cap; i = i->ifa_next)
+        if (i->ifa_addr && i->ifa_addr->sa_family == AF_INET && (i->ifa_flags & IFF_UP) && (i->ifa_flags & IFF_RUNNING) && !(i->ifa_flags & IFF_LOOPBACK))
             out[n++] = ((struct sockaddr_in *)i->ifa_addr)->sin_addr.s_addr;
     freeifaddrs(ifs);
-    if (n < cap) out[n++] = htonl(INADDR_LOOPBACK);
+    if (!n) out[n++] = htonl(INADDR_LOOPBACK);
     return n;
 }
 static uint64_t hostent_for(const char *name, uint32_t addr) {
@@ -388,6 +391,8 @@ NATIVE(shell32, SHGetSpecialFolderPathA, 4) { const char *p = csidl_path(a[2]); 
 NATIVE(shell32, SHFileOperationW, 1) { return 0; }
 NATIVE(shell32, ShellExecuteExA, 1) { set_last_error(2); return 0; }
 NATIVE(shell32, ShellExecuteA, 6) { return 2; }
+NATIVE(shell32, ShellExecuteW, 6) { return 2; }   /* SE_ERR_FNF: no other program is opened */
+NATIVE(shell32, SHGetSpecialFolderPathW, 4) { const char *p = csidl_path(a[2]); mkdirs_host(p); u2w(p, P(a[1]), 260); return 1; }
 NATIVE(dbghelp, MiniDumpWriteDump, 7) { return 0; }
 NATIVE(psapi, GetModuleInformation, 4) { memset(P(a[2]), 0, a[3]); return 0; }
 NATIVE(psapi, GetProcessMemoryInfo, 3) { memset(P(a[1]), 0, a[2]); return 1; }
@@ -402,4 +407,4 @@ NATIVE(psapi, GetPerformanceInfo, 2) {
     return 1;
 }
 NATIVE(psapi, GetModuleBaseNameA, 4) { const char *n = pe2_module_name(a[1] ? a[1] : 0x400000); if (!n) n = pe2_program_exe; snprintf(P(a[2]), a[3], "%s", n); return strlen(P(a[2])); }
-NATIVE(psapi, GetModuleFileNameExA, 4) { snprintf(P(a[2]), a[3], "%s\\%s", pe2_gamedir_win, pe2_program_exe); return strlen(P(a[2])); }
+NATIVE(psapi, GetModuleFileNameExA, 4) { snprintf(P(a[2]), a[3], "%s", pe2_program_path_win()); return strlen(P(a[2])); }

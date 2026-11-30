@@ -203,7 +203,11 @@ static void reg_name(gen *g, char *o, size_t cap, uint32_t tok, int is_dst, cons
     case R_TEMP: case R_TEMPF16: snprintf(o, cap, "r%d", n); break;
     case R_INPUT:
         if (p->ps) {
-            if (p->major >= 3 && pr && pr->has_rel) { snprintf(o, cap, "vin_rel_unsupported"); break; }
+            if (p->major >= 3 && pr && pr->has_rel) {      /* v[aL + n]: the inputs as an array (VIN, made in the prologue) */
+                int rt = regtype(pr->rel), comp = (pr->rel >> 16) & 3;
+                const char *idx = rt == R_LOOP ? "aL" : comp == 0 ? "a0.x" : comp == 1 ? "a0.y" : comp == 2 ? "a0.z" : "a0.w";
+                snprintf(o, cap, "VIN[clamp(int(%s) + %d, 0, 15)]", idx, n); break;
+            }
             snprintf(o, cap, "v%d", n);
         } else snprintf(o, cap, "v%d", n);
         break;
@@ -215,7 +219,8 @@ static void reg_name(gen *g, char *o, size_t cap, uint32_t tok, int is_dst, cons
                 int rt = regtype(pr->rel), comp = (pr->rel >> 16) & 3;
                 idx = rt == R_LOOP ? "aL" : comp == 0 ? "a0.x" : comp == 1 ? "a0.y" : comp == 2 ? "a0.z" : "a0.w";
             }
-            snprintf(o, cap, "C[clamp(%s + %d, 0, 255)]", idx, base);
+            if (base < 256) snprintf(o, cap, "d3d_crel(C, %s + %d)", idx, base);
+            else snprintf(o, cap, "C[clamp(%s + %d, 0, 255)]", idx, base);
         } else if (base < 256 && p->defc_set[base]) snprintf(o, cap, "D%d", base);
         else snprintf(o, cap, "C[%d]", base);
         break;
@@ -599,9 +604,23 @@ int attr_slot_for(int usage, int index) {
     default: return -1;
     }
 }
+/* Relative constant reads (c[a0.x + n]) as D3D9 makes them: a register the shader defines itself (def) reads that value,
+   as the hardware loads defined constants into the same register file the index reaches; any other register in range
+   reads the program's constant; an index outside the file reads 0, as on the hardware (and in Wine and DXVK). Clamping
+   the index into C[] instead made C&C 3's particles take their quad corners (defined in the shader at c21..c24 and
+   reached as c[a0.w + 16]) from whatever the game had last set there: a refinery's dust became beams and sheets
+   across the whole view. */
+static void gen_crel(sb *b, const prog *p) {
+    if (!p->uses_rel_c) return;
+    sbf(b, "static inline float4 d3d_crel(constant float4 *C, int i) {\n    switch (i) {\n");
+    for (int i = 0; i < 256; i++) if (p->defc_set[i])
+        sbf(b, "    case %d: return float4(%.9g, %.9g, %.9g, %.9g);\n", i, p->defc[i][0], p->defc[i][1], p->defc[i][2], p->defc[i][3]);
+    sbf(b, "    default: return uint(i) < %uu ? C[i] : float4(0.0);\n    }\n}\n", p->ps ? 224u : 256u);
+}
 static char *gen_vs(prog *p, const shader_key *key, const vlink *pslink) {
     sb b = {0}; gen g = {p, &b, key, 0, ""};
     sbf(&b, "%s", PRELUDE);
+    gen_crel(&b, p);
     vout outs[32]; int nout = vs_outputs(p, outs);
     /* the varying struct carries everything the vs writes and everything the paired ps reads */
     vout all[48]; int nall = 0;
@@ -662,7 +681,12 @@ static char *gen_vs(prog *p, const shader_key *key, const vlink *pslink) {
         else sbf(&b, "    out.%s = float4(0.0);\n", vn);
     }
     sbf(&b, "    out.fog = oFog;\n");
-    if (key->points) sbf(&b, "    out.psize = %s;\n", p->writes_pts || p->major >= 3 ? "max(drv.ffmisc.x, 1.0)" : "max(drv.ffmisc.x, 1.0)");
+    if (key->points) {   /* the size the shader writes (oPts, or a vs_3_0 output declared PSIZE), else D3DRS_POINTSIZE */
+        char ps[32] = "drv.ffmisc.x";
+        if (p->major >= 3) { for (int i = 0; i < 16; i++) if (p->vout[i].used && p->vout[i].usage == 4) { snprintf(ps, sizeof ps, "o%d.x", i); break; } }
+        else if (p->writes_pts) snprintf(ps, sizeof ps, "oPts");
+        sbf(&b, "    out.psize = max(%s, 1.0);\n", ps);
+    }
     sbf(&b, "    for (int i = 0; i < 6; i++) out.clip[i] = (drv.misc.x >> i) & 1 ? dot(oPos, drv.clip[i]) : 1.0;\n");
     /* D3D9 pixel centers sit half a pixel off GL/Metal ones */
     sbf(&b, "    oPos.xy += drv.pixofs.xy * oPos.w;\n    out.pos = oPos;\n    return out;\n}\n");
@@ -673,6 +697,7 @@ static char *gen_vs(prog *p, const shader_key *key, const vlink *pslink) {
 static char *gen_ps(prog *p, const shader_key *key) {
     sb b = {0}; gen g = {p, &b, key, 0, ""};
     sbf(&b, "%s", PRELUDE);
+    gen_crel(&b, p);
     sbf(&b, "struct PSIn {\n    float4 pos [[position]];\n");
     int ninp = 0;
     if (p->major >= 3) {
@@ -693,6 +718,11 @@ static char *gen_ps(prog *p, const shader_key *key) {
     sbf(&b, "};\n");
     sbf(&b, "fragment PSOut %s(PSIn in [[stage_in]], constant float4 *C [[buffer(0)]], constant int4 *I [[buffer(1)]], constant uint *B [[buffer(2)]], constant Drv &drv [[buffer(3)]], bool vFaceB [[front_facing]]",
         key->fname[0] ? key->fname : "ps_main");
+    /* point sprites: texture coordinate set 0 is the position across the sprite, 0 to 1 (as Direct3D 9 does); without
+       it each sprite sampled one texel and drew a flat square (smoke, gas, sparks). Other sets keep what the vertex
+       shader wrote (a particle's screen position for a soft fade, its colour ramp) */
+    int sprite = key->points == 2;
+    if (sprite) sbf(&b, ", float2 pc [[point_coord]]");
     for (int s = 0; s < 16; s++) if (p->samp_used >> s & 1) {
         int ty = p->samp_type[s] ? p->samp_type[s] : key->samp_kind[s] ? key->samp_kind[s] : 2;
         if ((key->depth_mask >> s & 1) && ty == 2) sbf(&b, ", depth2d<float> s%d [[texture(%d)]], sampler ss%d [[sampler(%d)]]", s, s, s, s);
@@ -702,11 +732,21 @@ static char *gen_ps(prog *p, const shader_key *key) {
     declare_temps(&g);
     sbf(&b, "    float4 vPos = float4(in.pos.xy, 0.0, 0.0); float4 vFace = float4(vFaceB ? 1.0 : -1.0); (void)vPos; (void)vFace;\n");
     sbf(&b, "    float tm[3] = {0.0, 0.0, 0.0}; (void)tm;\n");
-    if (p->major >= 3) { for (int i = 0; i < 16; i++) if (p->pin[i].used) sbf(&b, "    float4 v%d = in.v%d;\n", i, i); }
+    if (p->major >= 3) {
+        for (int i = 0; i < 16; i++) if (p->pin[i].used) {
+            if (sprite && p->pin[i].usage == 5 && p->pin[i].index == 0) sbf(&b, "    float4 v%d = float4(pc, 0.0, 1.0);\n", i);   /* TEXCOORD0 */
+            else sbf(&b, "    float4 v%d = in.v%d;\n", i, i);
+        }
+        /* a shader that indexes its inputs (v[aL + n]) reads them from an array; inputs it does not declare are 0 */
+        int rel = 0;
+        for (int k = 0; k < p->nins && !rel; k++) for (int j = 0; j < p->ins[k].nsrc; j++)
+            if (regtype(p->ins[k].src[j].tok) == R_INPUT && p->ins[k].src[j].has_rel) { rel = 1; break; }
+        if (rel) { sbf(&b, "    float4 VIN[16] = {"); for (int i = 0; i < 16; i++) { if (p->pin[i].used) sbf(&b, "%sv%d", i ? ", " : "", i); else sbf(&b, "%sfloat4(0.0)", i ? ", " : ""); } sbf(&b, "};\n"); }
+    }
     else {
         for (int i = 0; i < 2; i++) sbf(&b, "    float4 v%d = %s;\n", i, p->pin[i].used ? (i ? "saturate(in.v1)" : "saturate(in.v0)") : "float4(0.0)");
         for (int i = 0; i < 8; i++) {
-            if (p->tex_used_ps1 >> i & 1) sbf(&b, "    float4 tc%d = in.tc%d;\n", i, i);
+            if (p->tex_used_ps1 >> i & 1) sbf(&b, sprite && i == 0 ? "    float4 tc%d = float4(pc, 0.0, 1.0);\n" : "    float4 tc%d = in.tc%d;\n", i, i);
             else sbf(&b, "    float4 tc%d = float4(0.0);\n", i);
             /* ps2.x reads texcoords as t#; ps1.x t# registers start as the coordinates, then hold sample results */
             sbf(&b, "    float4 t%d = tc%d;\n", i, i);

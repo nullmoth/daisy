@@ -181,6 +181,7 @@ static id<MTLFunction> shader_function(device *d, res *sh, const shader_key *k0,
         k.depth_mask = dm; k.proj_mask = pm; for (int i = 0; i < 16; i++) k.samp_kind[i] = kinds[i] ? kinds[i] : 2;
         int any = dm || pm; for (int i = 0; i < 16; i++) any |= kinds[i];
         if (any) variant = (uint32_t)fnv64(kinds, 16) ^ dm * 40503u ^ pm * 2654435761u;
+        if (k.points == 2) variant ^= 0x85ebca6bu;                   /* point sprites read their coordinates */
     } else {
         if (k.points) variant ^= 0x9e3779b9u;
         if (sh->info.major >= 3 && ps_for_link) { link = ps_for_link->info.link; variant ^= (uint32_t)fnv64(&link, sizeof link); }
@@ -346,7 +347,7 @@ static id<MTLSamplerState> sampler(device *d, const uint32_t *ss, int levels) {
 }
 
 /* ---------------- transient data ---------------- */
-static uint32_t ring_alloc(device *d, uint32_t size, uint32_t align, void **ptr, id<MTLBuffer> *buf) {
+uint32_t ring_alloc(device *d, uint32_t size, uint32_t align, void **ptr, id<MTLBuffer> *buf) {
     uint32_t off = (d->ring_off + align - 1) & ~(align - 1);
     if (off + size > d->ring[d->ring_idx].length) {
         /* this frame's ring is full: finish the frame's work so far and start the ring over */
@@ -369,6 +370,12 @@ static MTLPrimitiveType mprim(uint32_t prim) {
     switch (prim) { case 1: return MTLPrimitiveTypePoint; case 2: return MTLPrimitiveTypeLine; case 3: return MTLPrimitiveTypeLineStrip; case 5: return MTLPrimitiveTypeTriangleStrip; default: return MTLPrimitiveTypeTriangle; }
 }
 
+/* an indexed draw with no usable index buffer (none set, or one without memory): Windows fails the call
+   (D3DERR_INVALIDCALL); handed to Metal it crashed the driver */
+static uint32_t no_ib(res *ib) {
+    static int said; if (said++ < 5) fprintf(stderr, "d3d: indexed draw without an index buffer (%s) skipped\n", !ib ? "none set" : !ib->bk ? "no backing" : "no Metal buffer");
+    return D3DERR_INVALIDCALL;
+}
 uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint32_t base, uint32_t min_index, uint32_t num_verts,
                      uint32_t start, const void *up_vb, uint32_t up_stride, const void *up_ib, uint32_t up_ifmt) {
     (void)min_index; (void)num_verts;
@@ -398,7 +405,7 @@ uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint
     /* shader keys */
     memset(k.vk.attr_slot, -1, sizeof k.vk.attr_slot);
     int points = prim == 1;
-    k.vk.points = k.pk.points = points;
+    k.vk.points = points; k.pk.points = points ? (d->s.rs[156] ? 2 : 1) : 0;   /* D3DRS_POINTSPRITEENABLE */
     int nrt = 0; for (int i = 0; i < 4; i++) if (d->rt[i]) { k.rtfmt[i] = (uint32_t)d->rt[i]->parent->tex.pixelFormat; nrt = i + 1; }
     k.vk.num_rt = k.pk.num_rt = nrt;
     res *dsr = d->ds && d->ds->w >= d->rt[0]->w && d->ds->h >= d->rt[0]->h ? d->ds : 0;
@@ -444,7 +451,7 @@ uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint
     k.blend[0] = rs[27]; k.blend[1] = rs[19]; k.blend[2] = rs[20]; k.blend[3] = rs[171]; k.blend[4] = rs[206];
     k.blend[5] = rs[207]; k.blend[6] = rs[208]; k.blend[7] = rs[209];
     k.blend[8] = (rs[168] & 0xf) | (rs[190] & 0xf) << 4 | (rs[191] & 0xf) << 8 | (rs[192] & 0xf) << 12;
-    k.blend[9] = points;
+    k.blend[9] = k.pk.points;   /* points, or point sprites: their pixel shaders differ */
     @autoreleasepool {
         begin_pass(d);
         id<MTLRenderPipelineState> p = pipeline(d, &k, el, nel, vs, ps);
@@ -565,18 +572,24 @@ uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint
                 int used = 0; for (int x = 0; x < nel; x++) if (el[x].stream == i) used = 1;
                 if (!used) continue;
                 res *b = R(s->stream[i]);
-                if (!b) { [e setVertexBuffer:g_dev->ring[0] offset:0 atIndex:16 + i]; continue; }
+                if (!b || !b->bk) { [e setVertexBuffer:g_dev->ring[0] offset:0 atIndex:16 + i]; continue; }   /* none, or released and freed */
                 b->bk->last_use = d->submit;
                 [e setVertexBuffer:b->bk->buf offset:s->stream_off[i] atIndex:16 + i];
             }
         }
         d->draws++;
+        /* PE2_SKIP_SHADER=vs_<hash>,ps_<hash>,...: drop draws that use one of those shaders (diagnostic: which effect
+           makes an artifact; the names are the draw log's vsname/psname) */
+        { static const char *sk = (const char *)-1; if (sk == (const char *)-1) sk = getenv("PE2_SKIP_SHADER");
+          if (sk) { char nm[24]; if (vs) { snprintf(nm, sizeof nm, "vs_%016llx", fnv64(vs->code, 4 * vs->ncode)); if (strstr(sk, nm)) return D3D_OK; }
+                    if (ps) { snprintf(nm, sizeof nm, "ps_%016llx", fnv64(ps->code, 4 * ps->ncode)); if (strstr(sk, nm)) return D3D_OK; } } }
         /* PE2_SKIP_TEX=WxH: drop draws whose texture 0 has that size (diagnostic: which draws make an artifact) */
         if (getenv("PE2_SKIP_TEX") && R(s->tex[0])) { char sz[32]; snprintf(sz, sizeof sz, "%ux%u", R(s->tex[0])->w, R(s->tex[0])->h); if (!strcmp(sz, getenv("PE2_SKIP_TEX"))) return D3D_OK; }
         /* PE2_DRAWLOG_TEX=WxH: log the first 3 draws whose texture 0 has that size, whatever the frame */
         static int texlog_left = 3; int texlog = 0;
         if (getenv("PE2_DRAWLOG_TEX") && texlog_left > 0 && R(s->tex[0])) { char sz[32]; snprintf(sz, sizeof sz, "%ux%u", R(s->tex[0])->w, R(s->tex[0])->h); if (!strcmp(sz, getenv("PE2_DRAWLOG_TEX"))) { texlog = 1; texlog_left--; } }
-        if (texlog || (drawlog >= 0 && pe2_frame_no() == (uint64_t)drawlog)) {
+        extern uint64_t pe2_drawlog_until;
+        if (texlog || (drawlog >= 0 && pe2_frame_no() == (uint64_t)drawlog) || pe2_frame_no() < pe2_drawlog_until) {
             fprintf(stderr, "draw %llu: vs %u ps %u(%d.%d) prim %u n %u idx %d up %d | rt0 %ux%u fmt %#x ds %s | blend %u %u/%u zen %u zw %u zf %u cull %u at %u/%u fog %u | vp %u,%u %ux%u | tex",
                     d->draws, k.vs, k.ps, ps ? ps->info.major : 0, ps ? ps->info.minor : 0, prim, count, indexed, up_vb != 0,
                     d->rt[0]->w, d->rt[0]->h, d->rt[0]->fmt, dsr ? "yes" : "no", rs[27], rs[19], rs[20], rs[7], rs[14], rs[23], rs[22], rs[15], rs[24], rs[28],
@@ -592,10 +605,10 @@ uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint
             fprintf(stderr, " | sc %u [%d,%d,%d,%d] cwm %#x srgb %u", rs[174], s->scissor[0], s->scissor[1], s->scissor[2], s->scissor[3], rs[168], rs[194]);
             fprintf(stderr, " | c4 %.3g %.3g %.3g %.3g", s->vsf[4][0], s->vsf[4][1], s->vsf[4][2], s->vsf[4][3]);
             for (int ci = 5; ci <= 10; ci++) fprintf(stderr, " c%d %.3g %.3g %.3g %.3g", ci, s->vsf[ci][0], s->vsf[ci][1], s->vsf[ci][2], s->vsf[ci][3]);
-            { res *vb0 = R(s->stream[0]); if (vb0 && !up_vb && s->stream_stride[0] == 16) { int16_t *sh = (int16_t *)(vb0->bk->mem + s->stream_off[0] + base * 16); uint8_t *ub = (uint8_t *)sh; fprintf(stderr, " | raw %d %d %d %d col %02x%02x%02x%02x tc %d %d", sh[0], sh[1], sh[2], sh[3], ub[8], ub[9], ub[10], ub[11], sh[6], sh[7]); } }
+            { res *vb0 = R(s->stream[0]); if (vb0 && vb0->bk && !up_vb && s->stream_stride[0] == 16) { int16_t *sh = (int16_t *)(vb0->bk->mem + s->stream_off[0] + base * 16); uint8_t *ub = (uint8_t *)sh; fprintf(stderr, " | raw %d %d %d %d col %02x%02x%02x%02x tc %d %d", sh[0], sh[1], sh[2], sh[3], ub[8], ub[9], ub[10], ub[11], sh[6], sh[7]); } }
             /* first vertex of stream 0 as floats, and the declaration */
             res *vb = R(s->stream[0]);
-            if (vb && !up_vb) { float *v = (float *)(vb->bk->mem + s->stream_off[0] + (indexed ? base : base) * s->stream_stride[0]); fprintf(stderr, " | v0 %.4g %.4g %.4g %.4g stride %u", v[0], v[1], v[2], v[3], s->stream_stride[0]); }
+            if (vb && vb->bk && !up_vb) { float *v = (float *)(vb->bk->mem + s->stream_off[0] + (indexed ? base : base) * s->stream_stride[0]); fprintf(stderr, " | v0 %.4g %.4g %.4g %.4g stride %u", v[0], v[1], v[2], v[3], s->stream_stride[0]); }
             for (int x = 0; x < nel; x++) fprintf(stderr, " [s%u o%u t%u u%u.%u]", el[x].stream, el[x].offset, el[x].type, el[x].usage, el[x].index);
             fprintf(stderr, "\n");
         }
@@ -606,7 +619,7 @@ uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint
             const uint8_t *src = 0; int i16 = 1;
             if (indexed) {
                 if (up_ib) { src = up_ib; i16 = up_ifmt == 101; }
-                else { res *ib = R(s->indices); if (!ib) return D3D_OK; src = ib->bk->mem; i16 = ib->fmt == 101; src += start * (i16 ? 2 : 4); }
+                else { res *ib = R(s->indices); if (!ib || !ib->bk || !ib->bk->mem) return no_ib(ib); src = ib->bk->mem; i16 = ib->fmt == 101; src += start * (i16 ? 2 : 4); }
             }
             for (uint32_t t = 0; t < tris; t++) {
                 uint32_t v[3] = {0, t + 1, t + 2};
@@ -627,11 +640,12 @@ uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint
         if (up_ib) {
             i16 = up_ifmt == 101; void *dst; ioff = ring_alloc(d, nv * (i16 ? 2 : 4), 4, &dst, &ibuf); memcpy(dst, up_ib, nv * (i16 ? 2 : 4));
         } else {
-            res *ib = R(s->indices); if (!ib) return D3D_OK;
+            res *ib = R(s->indices); if (!ib || !ib->bk || !ib->bk->buf) return no_ib(ib);
             i16 = ib->fmt == 101; ib->bk->last_use = d->submit;
             ibuf = ib->bk->buf; ioff = start * (i16 ? 2 : 4);
             if (ioff & 3) { void *dst; ioff = ring_alloc(d, nv * 2, 4, &dst, &ibuf); memcpy(dst, ib->bk->mem + start * 2, nv * 2); }
         }
+        if (!ibuf) return no_ib(0);
         [e drawIndexedPrimitives:mp indexCount:nv indexType:i16 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32 indexBuffer:ibuf indexBufferOffset:ioff
                    instanceCount:inst baseVertex:up_ib ? 0 : base baseInstance:0];
     }
