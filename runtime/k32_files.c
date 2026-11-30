@@ -198,8 +198,9 @@ NATIVE(kernel32, GetDiskFreeSpaceA, 5) {
 NATIVE(kernel32, GetDriveTypeA, 1) { return 3; }
 NATIVE(kernel32, GetDriveTypeW, 1) { return 3; }
 NATIVE(kernel32, GetLogicalDrives, 0) { return 4; }
+#include "machine_id.h"
 NATIVE(kernel32, GetVolumeInformationA, 8) {
-    if (a[1]) strcpy(P(a[1]), "MAC"); if (a[3]) *(uint32_t *)P(a[3]) = 0x12345678;
+    if (a[1]) strcpy(P(a[1]), "MAC"); if (a[3]) *(uint32_t *)P(a[3]) = pe2_machine_serial();   /* per Mac, as each Windows disk has its own */
     if (a[4]) *(uint32_t *)P(a[4]) = 255; if (a[5]) *(uint32_t *)P(a[5]) = 0x3; if (a[6]) strcpy(P(a[6]), "NTFS");
     return 1;
 }
