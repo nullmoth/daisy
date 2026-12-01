@@ -8,8 +8,18 @@ extern const char *pe2_program_exe;            /* generated */
 void pe2_set_cmdline(const char *exe_win, int argc, char **argv);
 void pe2_set_cwd_win(const char *w);
 static void start(int argc, char **argv) {
-    char exe_win[300]; snprintf(exe_win, sizeof exe_win, "%s\\%s", pe2_gamedir_win, pe2_program_exe);
-    pe2_set_cmdline(exe_win, argc - 1, argv + 1);
+    /* opened without arguments (from the Finder): the ones the game's own launcher passes, if the build named any */
+    /* %GAMEDIR% in one of them is the game folder as the program sees it (C:\data): a launcher passes full paths */
+    int n = 0; while (pe2_program_args[n]) n++;
+    char *def[64]; if (n > 64) n = 64;
+    for (int i = 0; i < n; i++) {
+        const char *s = pe2_program_args[i], *g = strstr(s, "%GAMEDIR%");
+        if (!g) { def[i] = (char *)s; continue; }
+        size_t k = strlen(s) + strlen(pe2_gamedir_win); def[i] = malloc(k);
+        snprintf(def[i], k, "%.*s%s%s", (int)(g - s), s, pe2_gamedir_win, g + 9);
+    }
+    if (argc <= 1 && n) pe2_set_cmdline(pe2_program_path_win(), n, def);
+    else pe2_set_cmdline(pe2_program_path_win(), argc - 1, argv + 1);
     pe2_set_cwd_win(pe2_gamedir_win);
     pe2_run(pe2_program_exe);
 }
@@ -21,8 +31,9 @@ static void start(int argc, char **argv) {
 #include <dispatch/dispatch.h>
 void w64_main_loop(void);
 static int g_argc; static char **g_argv; static dispatch_semaphore_t g_ready;
+void pe2_prof_main(void);
 static void *program(void *x) {
-    (void)x; pe2_init(g_argc, g_argv); dispatch_semaphore_signal(g_ready);
+    (void)x; pe2_prof_main(); pe2_init(g_argc, g_argv); dispatch_semaphore_signal(g_ready);
     start(g_argc, g_argv); fflush(0); exit(0);
 }
 int main(int argc, char **argv) {

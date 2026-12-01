@@ -77,7 +77,7 @@ NATIVE(kernel32, VirtualFree, 3) {
     }
     pthread_mutex_unlock(&g_vl);
     uint32_t s = a[0] & ~0xfffu, n = (a[1] + (a[0] & 0xfff) + 0xfff) & ~0xfffu;   /* MEM_DECOMMIT: zero it */
-    mmap(P(s), n, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_ANON | MAP_PRIVATE, -1, 0);
+    pages_zero(s, n);
     return 1;
 }
 NATIVE(kernel32, VirtualProtect, 4) { if (a[3]) *(uint32_t *)P(a[3]) = 4; return 1; }
@@ -302,9 +302,23 @@ NATIVE(kernel32, GetCurrentThread, 0) { return 0xfffffffe; }
 NATIVE(kernel32, GetCurrentThreadId, 0) { return *teb32(TEB_TID); }
 NATIVE(kernel32, GetCurrentProcess, 0) { return 0xffffffff; }
 NATIVE(kernel32, GetCurrentProcessId, 0) { return (uint32_t)getpid(); }
-NATIVE(kernel32, Sleep, 1) { if (a[0] == 0) sched_yield(); else usleep(a[0] * 1000); return 0; }
-NATIVE(kernel32, SleepEx, 2) { if (a[0] == 0) sched_yield(); else usleep(a[0] * 1000); return 0; }
-NATIVE(kernel32, SwitchToThread, 0) { sched_yield(); return 1; }
+extern int pe2_prof_on; void pe2_prof_spin(uint32_t ret);   /* prof.c: who yields (a[-1] is the caller's return address) */
+/* Sleep(0) and SwitchToThread give up the rest of the time slice. A thread that does nothing else between them is
+   waiting (C&C 3's frame limiter: millions of Sleep(0) a second until the next 30 Hz tick, a whole core busy, as on
+   Windows). After 200 yields in a row, each a few microseconds after the last, the thread sleeps 100 us instead: the
+   wait ends at most 0.1 ms late and the core is free. PE2_SPIN_SLEEP=0 keeps every one a plain yield. */
+#include <mach/mach_time.h>
+static void yield_now(void) {
+    static int on = -1; static double tick; if (on < 0) { const char *e = getenv("PE2_SPIN_SLEEP"); on = !e || *e != '0'; mach_timebase_info_data_t tb; mach_timebase_info(&tb); tick = (double)tb.numer / tb.denom; }
+    static __thread uint64_t last; static __thread uint32_t run;
+    uint64_t now = mach_absolute_time();
+    run = (now - last) * tick < 20000.0 ? run + 1 : 0;   /* within 20 us of the previous one */
+    if (on && run > 200) usleep(100); else sched_yield();
+    last = mach_absolute_time();
+}
+NATIVE(kernel32, Sleep, 1) { if (a[0] == 0) { if (pe2_prof_on) pe2_prof_spin(a[-1]); yield_now(); } else usleep(a[0] * 1000); return 0; }
+NATIVE(kernel32, SleepEx, 2) { if (a[0] == 0) { if (pe2_prof_on) pe2_prof_spin(a[-1]); yield_now(); } else usleep(a[0] * 1000); return 0; }
+NATIVE(kernel32, SwitchToThread, 0) { if (pe2_prof_on) pe2_prof_spin(a[-1]); yield_now(); return 1; }
 NATIVE(kernel32, DuplicateHandle, 7) {
     uint32_t src = a[1];
     if (src == 0xfffffffe) { wobj *o = calloc(1, sizeof *o); o->teb = pe2_teb; o->exitcode = 259; src = h_new(H_THREAD, o); }
@@ -349,7 +363,12 @@ NATIVE(kernel32, GetVersionExA, 1) {
     if (sz >= 156) { uint16_t *x = (uint16_t *)((char *)v + 148); x[0] = 2; x[1] = 0; x[2] = 0x100; }
     return 1;
 }
-NATIVE(kernel32, GetComputerNameA, 2) { strcpy(P(a[0]), "MAC"); *(uint32_t *)P(a[1]) = 3; return 1; }
+#include "machine_id.h"
+NATIVE(kernel32, GetComputerNameA, 2) {   /* this Mac's own anonymous name (machine_id.h); the buffer holds 16 at least */
+    char n[16]; pe2_machine_name(n, sizeof n); uint32_t *len = P(a[1]), k = (uint32_t)strlen(n);
+    if (*len <= k) { *len = k + 1; set_last_error(111); return 0; }
+    strcpy(P(a[0]), n); *len = k; return 1;
+}
 
 /* ---------------- environment / command line ---------------- */
 static const char *g_env[64] = {"ALLUSERSPROFILE=C:\\Documents and Settings\\All Users", "COMPUTERNAME=MAC",
@@ -416,16 +435,30 @@ static uint32_t modfilename(uint32_t h, char *out, uint32_t cap) {
     const char *n = pe2_module_name(h ? h : pe2_exe_base);
     if (!n) { set_last_error(126); return 0; }
     char tmp[300]; int k = snprintf(tmp, sizeof tmp, "%s\\%s", pe2_gamedir_win, n);
-    if (strcasecmp(n + strlen(n) - 4, ".exe") && strcasecmp(n + strlen(n) - 4, ".dll")) k = snprintf(tmp, sizeof tmp, "C:\\WINDOWS\\system32\\%s", n);
+    if ((h ? h : pe2_exe_base) == pe2_exe_base) k = snprintf(tmp, sizeof tmp, "%s", pe2_program_path_win());   /* any extension (cnc3game.dat) */
+    else if (strcasecmp(n + strlen(n) - 4, ".exe") && strcasecmp(n + strlen(n) - 4, ".dll")) k = snprintf(tmp, sizeof tmp, "C:\\WINDOWS\\system32\\%s", n);
     if (!cap) return 0;
     snprintf(out, cap, "%s", tmp);
     return (uint32_t)k < cap ? (uint32_t)k : cap;
 }
 NATIVE(kernel32, GetModuleFileNameA, 3) { return modfilename(a[0], P(a[1]), a[2]); }
 NATIVE(kernel32, GetModuleFileNameW, 3) { char t[300]; uint32_t n = modfilename(a[0], t, sizeof t); if (!n) return 0; return u2w(t, P(a[1]), a[2]); }
+/* a message about a name is written its first 3 times: C&C 3 asks for d3d9.dll and its DebugSetMute (absent, as in
+   Windows' release runtime) a dozen times a second for its whole run, and wrote two lines each time, even untraced */
+static int first_times(const char *a, const char *b) {
+    static uint64_t seen[256]; static uint8_t cnt[256]; static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+    uint64_t h = 0xcbf29ce484222325ull; for (const char *s = a; s && *s; s++) h = (h ^ (uint8_t)(*s | 0x20)) * 0x100000001b3ull;
+    h = (h ^ 0xff) * 0x100000001b3ull; for (const char *s = b; s && *s; s++) h = (h ^ (uint8_t)*s) * 0x100000001b3ull;
+    pthread_mutex_lock(&m); int r = 1;
+    for (int i = 0, j = (int)(h & 255); i < 256; i++, j = (j + 1) & 255) {
+        if (seen[j] == h) { r = cnt[j] < 3; if (r) cnt[j]++; break; }
+        if (!seen[j]) { seen[j] = h; cnt[j] = 1; break; }
+    }
+    pthread_mutex_unlock(&m); return r;
+}
 NATIVE(kernel32, LoadLibraryA, 1) {
     uint32_t h = pe2_load_library(P(a[0]));
-    if (trace() || !h) fprintf(stderr, "pe2: LoadLibrary(%s) = %#x\n", (char *)P(a[0]), h);
+    if ((trace() || !h) && first_times(P(a[0]), 0)) fprintf(stderr, "pe2: LoadLibrary(%s) = %#x\n", (char *)P(a[0]), h);
     if (!h) set_last_error(126);
     return h;
 }
@@ -436,7 +469,8 @@ NATIVE(kernel32, DisableThreadLibraryCalls, 1) { return 1; }
 NATIVE(kernel32, GetProcAddress, 2) {
     uint32_t r = a[1] >> 16 ? pe2_get_proc(a[0], P(a[1]), 0) : pe2_get_proc(a[0], 0, a[1]);
     if (!r) {
-        if (trace() || 1) fprintf(stderr, "pe2: GetProcAddress(%s, %s) = 0\n", pe2_module_name(a[0]) ? pe2_module_name(a[0]) : "?", a[1] >> 16 ? (char *)P(a[1]) : "#ord");
+        const char *mn = pe2_module_name(a[0]) ? pe2_module_name(a[0]) : "?", *fn = a[1] >> 16 ? (char *)P(a[1]) : "#ord";
+        if (first_times(mn, fn)) fprintf(stderr, "pe2: GetProcAddress(%s, %s) = 0\n", mn, fn);
         set_last_error(127);
     }
     return r;

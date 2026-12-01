@@ -41,22 +41,10 @@ static uint32_t wsend(uint32_t h, uint32_t m, uint32_t wp, uint32_t lp) {
     return (uint32_t)pe2_callback(w->wndproc, args, 4);
 }
 
-/* ---- keys: mac virtual keycode -> PC scancode (DIK) and Windows VK ---- */
-static const struct { uint8_t mac, scan, vk; } K[] = {
- {0x00,30,'A'},{0x01,31,'S'},{0x02,32,'D'},{0x03,33,'F'},{0x04,35,'H'},{0x05,34,'G'},{0x06,44,'Z'},{0x07,45,'X'},
- {0x08,46,'C'},{0x09,47,'V'},{0x0B,48,'B'},{0x0C,16,'Q'},{0x0D,17,'W'},{0x0E,18,'E'},{0x0F,19,'R'},{0x10,21,'Y'},
- {0x11,20,'T'},{0x12,2,'1'},{0x13,3,'2'},{0x14,4,'3'},{0x15,5,'4'},{0x16,7,'6'},{0x17,6,'5'},{0x18,13,0xBB},
- {0x19,10,'9'},{0x1A,8,'7'},{0x1B,12,0xBD},{0x1C,9,'8'},{0x1D,11,'0'},{0x1E,27,0xDD},{0x1F,24,'O'},{0x20,22,'U'},
- {0x21,26,0xDB},{0x22,23,'I'},{0x23,25,'P'},{0x24,28,0x0D},{0x25,38,'L'},{0x26,36,'J'},{0x27,40,0xDE},{0x28,37,'K'},
- {0x29,39,0xBA},{0x2A,43,0xDC},{0x2B,51,0xBC},{0x2C,53,0xBF},{0x2D,49,'N'},{0x2E,50,'M'},{0x2F,52,0xBE},{0x30,15,0x09},
- {0x31,57,0x20},{0x32,41,0xC0},{0x33,14,0x08},{0x35,1,0x1B},{0x37,0xDB,0x5B},{0x36,0xDC,0x5C},{0x38,42,0xA0},
- {0x39,58,0x14},{0x3A,56,0xA4},{0x3B,29,0xA2},{0x3C,54,0xA1},{0x3D,0xB8,0xA5},{0x3E,0x9D,0xA3},
- {0x41,83,0x6E},{0x43,55,0x6A},{0x45,78,0x6B},{0x4B,0xB5,0x6F},{0x4C,0x9C,0x0D},{0x4E,74,0x6D},{0x52,82,0x60},
- {0x53,79,0x61},{0x54,80,0x62},{0x55,81,0x63},{0x56,75,0x64},{0x57,76,0x65},{0x58,77,0x66},{0x59,71,0x67},
- {0x5B,72,0x68},{0x5C,73,0x69},{0x60,63,0x74},{0x61,64,0x75},{0x62,65,0x76},{0x63,61,0x72},{0x64,66,0x77},
- {0x65,67,0x78},{0x67,87,0x7A},{0x6D,68,0x79},{0x6F,88,0x7B},{0x72,0xD2,0x2D},{0x73,0xC7,0x24},{0x74,0xC9,0x21},
- {0x75,0xD3,0x2E},{0x76,62,0x73},{0x77,0xCF,0x23},{0x78,60,0x71},{0x79,0xD1,0x22},{0x7A,59,0x70},{0x7B,0xCB,0x25},
- {0x7C,0xCD,0x27},{0x7D,0xD0,0x28},{0x7E,0xC8,0x26}};
+/* ---- keys: mac virtual keycode -> PC scancode (DIK) and Windows VK (keymap.h) ---- */
+#include "keymap.h"
+#include "keynames.h"
+#define K pe2_keymap
 static int key_lookup(uint16_t mac, uint8_t *scan, uint8_t *vk) {
     for (size_t i = 0; i < sizeof K / sizeof *K; i++) if (K[i].mac == mac) { *scan = K[i].scan; *vk = K[i].vk; return 1; }
     return 0;
@@ -475,11 +463,39 @@ NATIVE(user32, MapVirtualKeyExA, 3) {
     return 0;
 }
 NATIVE(user32, MapVirtualKeyA, 2) { uint32_t b[3] = {a[0], a[1], 0}; return n_user32_MapVirtualKeyExA(b); }
-NATIVE(user32, ToAsciiEx, 6) {
-    uint32_t vk = a[0]; uint8_t *ks = P(a[2]); int shift = ks && (ks[0x10] & 0x80); char c = 0;
-    if (vk >= 'A' && vk <= 'Z') c = shift ? vk : vk + 32; else if (vk >= '0' && vk <= '9') c = vk; else if (vk == 0x20) c = ' ';
-    if (!c) return 0; *(uint16_t *)P(a[3]) = (uint8_t)c; return 1;
+/* the character a VK types with this key state (US layout 0409, as GetKeyboardLayout reports): Shift, and Caps Lock
+   for letters */
+static uint16_t vk_typed(uint32_t vk, const uint8_t *ks) {
+    int shift = ks && (ks[0x10] & 0x80), caps = ks && (ks[0x14] & 1);
+    if (vk >= 'A' && vk <= 'Z' && caps) shift = !shift;
+    return pe2_vkchar(vk & 0xff, shift);
 }
+NATIVE(user32, ToAsciiEx, 6) { uint16_t c = vk_typed(a[0], P(a[2])); if (!c || !a[3]) return 0; *(uint16_t *)P(a[3]) = c; return 1; }
+NATIVE(user32, ToAscii, 5) { uint16_t c = vk_typed(a[0], P(a[2])); if (!c || !a[3]) return 0; *(uint16_t *)P(a[3]) = c; return 1; }
+NATIVE(user32, ToUnicodeEx, 7) { uint16_t c = vk_typed(a[0], P(a[2])); if (!c || !a[3] || (int32_t)a[4] < 1) return 0; ((uint16_t *)P(a[3]))[0] = c; if ((int32_t)a[4] > 1) ((uint16_t *)P(a[3]))[1] = 0; return 1; }
+NATIVE(user32, ToUnicode, 6) { uint32_t b[7] = {a[0], a[1], a[2], a[3], a[4], a[5], 0}; return n_user32_ToUnicodeEx(b); }
+/* VkKeyScan: character -> VK in the low byte, shift state in the high byte; -1 when no key types it */
+NATIVE(user32, VkKeyScanA, 1) { return (uint32_t)(int32_t)(int16_t)pe2_vkscan(a[0] & 0xff); }
+NATIVE(user32, VkKeyScanW, 1) { return (uint32_t)(int32_t)(int16_t)pe2_vkscan(a[0] & 0xffff); }
+NATIVE(user32, VkKeyScanExA, 2) { return (uint32_t)(int32_t)(int16_t)pe2_vkscan(a[0] & 0xff); }
+NATIVE(user32, VkKeyScanExW, 2) { return (uint32_t)(int32_t)(int16_t)pe2_vkscan(a[0] & 0xffff); }
+NATIVE(user32, MapVirtualKeyW, 2) { uint32_t b[3] = {a[0], a[1], 0}; return n_user32_MapVirtualKeyExA(b); }
+NATIVE(user32, MapVirtualKeyExW, 3) { return n_user32_MapVirtualKeyExA(a); }
+/* GetKeyNameText: the key of a key message's lParam, named as on the Mac's keyboard (keynames.m) */
+NATIVE(user32, GetKeyNameTextA, 3) {
+    char n[64]; int len = pe2_keyname_lparam(a[0], n, sizeof n, 1); int max = (int32_t)a[2];
+    if (max <= 0 || !a[1]) return 0;
+    if (len >= max) len = max - 1;
+    memcpy(P(a[1]), n, len); ((char *)P(a[1]))[len] = 0; return len;
+}
+NATIVE(user32, GetKeyNameTextW, 3) {
+    char n[64]; int len = pe2_keyname_lparam(a[0], n, sizeof n, 1); int max = (int32_t)a[2];
+    if (max <= 0 || !a[1]) return 0;
+    if (len >= max) len = max - 1;
+    uint16_t *w = P(a[1]); for (int i = 0; i < len; i++) w[i] = (uint8_t)n[i]; w[len] = 0; return len;
+}
+NATIVE(user32, GetKeyboardLayoutNameA, 1) { if (!a[0]) return 0; memcpy(P(a[0]), "00000409", 9); return 1; }
+NATIVE(user32, GetKeyboardLayoutNameW, 1) { if (!a[0]) return 0; uint16_t *w = P(a[0]); const char *s = "00000409"; for (int i = 0; i < 9; i++) w[i] = (uint8_t)s[i]; return 1; }
 NATIVE(user32, SendInput, 3) { return a[0]; }
 NATIVE(user32, InflateRect, 3) { int32_t *r = P(a[0]); r[0] -= a[1]; r[1] -= a[2]; r[2] += a[1]; r[3] += a[2]; return 1; }
 NATIVE(user32, SetRect, 5) { int32_t *r = P(a[0]); r[0] = a[1]; r[1] = a[2]; r[2] = a[3]; r[3] = a[4]; return 1; }

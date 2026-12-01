@@ -4,13 +4,17 @@ set -e; H="$(cd "$(dirname "$0")/.." && pwd)"; O="${1:-$H/build}/DAISY.app"; rm 
 C="$O/Contents"; mkdir -p "$C/MacOS" "$C/Resources/kit/tests/d3d11"
 clang -arch x86_64 -arch arm64 -O2 -fobjc-arc -mmacosx-version-min=12.0 -ffile-prefix-map="$H"=. -framework Cocoa -framework WebKit "$H/app/main.m" -o "$C/MacOS/DAISY"
 cp "$H/app/convert.sh" "$H/app/ui.html" "$H/assets/daisy.icns" "$C/Resources/"
-rsync -aL --exclude __pycache__ --exclude '*.pyc' --exclude '.DS_Store' "$H/pe2mac" "$H/runtime" "$H/w64" "$H/m32" "$C/Resources/kit/"
+rsync -aL --exclude __pycache__ --exclude '*.pyc' --exclude '.DS_Store' --exclude .build --exclude 'sage_fps/tests' "$H/pe2mac" "$H/runtime" "$H/w64" "$H/m32" "$H/games" "$C/Resources/kit/"
 # only the tools a conversion uses (convert.sh and what they import); the developer's scripts stay in the repository
 mkdir -p "$C/Resources/kit/tools"
 for t in anticheat.py build.py build_dx11lib.py build_m32.py build_shaderlib.py daisy64.py dxone.py exeicon.py gsmerge.py inno.py intake.py known.json sendlogs.py shtool.c stagemerge.py winplug.py; do
     cp "$H/tools/$t" "$C/Resources/kit/tools/" || { echo "missing tools/$t" >&2; exit 1; }
 done
 mkdir -p "$C/Resources/kit/tests/w64"; cp "$H/tests/d3d11/post.m" "$C/Resources/kit/tests/d3d11/"; cp "$H/tests/w64/exe_main.c" "$H/tests/w64/plug_main.c" "$C/Resources/kit/tests/w64/"   # a program's entry, a 64-bit plug-in's entry
+# DAISY_FROM=<an existing DAISY.app>: take the parts built from outside sources (system libraries, shader tools, the
+# slimmed Python and 7-Zip) from that app instead of the data folder; everything made from this repository is built anew
+F="${DAISY_FROM:-}"; [ -z "$F" ] || [ -d "$F/Contents/Resources/py" ] || { echo "DAISY_FROM is not a DAISY.app: $F" >&2; exit 1; }
+if [ -n "$F" ]; then : "${DAISY_SYS:=$F/Contents/Resources/kit/sys}"; : "${DAISY_SC:=$F/Contents/Resources/kit/sc}"; fi
 rsync -a "${DAISY_SYS:-$HOME/Work/pe2mac-data/z64/sys}/" "$C/Resources/kit/sys/"
 # shader tools for Direct3D 12 and for Direct3D 11 tessellation/geometry stages: the DirectX shader compiler (LLVM licence),
 # our DXIL assembler, bytecode converter and Metal converter front end, Apple's Metal shader converter library
@@ -19,6 +23,9 @@ S="${DAISY_SC:-$HOME/Work/pe2mac-data/sc}"; [ -x "$S/bin/conv12" ] || { echo "mi
 rsync -a "$S/" "$C/Resources/kit/sc/"
 # self-contained: a standalone Python 3.12 per CPU with capstone, and 7-Zip (universal). Only Apple's compiler comes from the system.
 X="${DAISY_BUNDLE:-$HOME/Work/pe2mac-data/py}"
+if [ -n "$F" ]; then
+    ditto "$F/Contents/Resources/py" "$C/Resources/py"; ditto "$F/Contents/Resources/bin" "$C/Resources/bin"
+else
 T=$(mktemp -d /tmp/daisy-py.XXXXXX); printf 'import capstone, json, lzma, bz2, zlib, multiprocessing.spawn, multiprocessing.popen_spawn_posix, multiprocessing.resource_tracker, multiprocessing.queues, multiprocessing.synchronize, concurrent.futures.process, concurrent.futures.thread\n' > "$T/stub.py"
 for a in x86_64:x86_64 arm64:aarch64; do   # only what the tools import (pyslim.py), so none of Python's own extras ship
     p="$X/inst/cpython-3.12.14-macos-${a#*:}-none"; d="$C/Resources/py/${a%%:*}"; w=$(ls "$X/wheels/capstone-"*"${a%%:*}.whl")
@@ -32,6 +39,10 @@ rm -rf "$T"
 for a in x86_64 arm64; do /usr/bin/python3 -c 'import sys; p=sys.argv[1]; b=open(p,"rb").read(); w=bytes.fromhex("47454d494e49"); n=b.count(w); assert n==1, n; open(p,"wb").write(b.replace(w,w[:3]+b"1"+w[4:]))' "$C/Resources/py/$a/bin/python3.12" || exit 1; done
 find "$C/Resources/py" -name '*.pyc' -delete; find "$C/Resources/py" -name __pycache__ -type d -empty -delete
 mkdir -p "$C/Resources/bin"; cp "$X/7z/7zz" "$C/Resources/bin/"; cp "$X/7z/License.txt" "$C/Resources/bin/7zz-License.txt"
+fi
+# 32-bit system libraries older games use without shipping them (msvcr80/90, d3dx9_NN), from Microsoft's redistributables
+# (tools/fetch_sys32.sh); a DAISY_SYS that already holds x86/ keeps its own
+[ -f "$C/Resources/kit/sys/x86/msvcr80.dll" ] || DAISY_7ZZ="$C/Resources/bin/7zz" "$H/tools/fetch_sys32.sh" "$C/Resources/kit/sys/x86" >/dev/null || { echo "could not fetch the 32-bit system libraries" >&2; exit 1; }
 cat > "$C/Info.plist" <<'P'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

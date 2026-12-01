@@ -1,0 +1,11 @@
+Vendored from https://github.com/CNCStuff/cnc3_fps_patch at commit 4b8d499ce6a11a8d774ac77d967eb9b4a9a0512f
+(src/*.c, src/*.h, docs/implementation.md, LICENSE: WTFPL v2). Not taken: dllmain.c, proxy_dinput8.c, config.c, log.c,
+memory_patch.c, common.c (replaced by i686/daisy_glue.c: there is no DLL, no ini file and no log file under DAISY).
+
+Local edits (each marked SAGE_HOST or SAGE_DAISY in the source):
+1. common.h: the 32-bit Windows #error is skipped under SAGE_HOST (the resolver is built for the Mac).
+2. game_layout.c: absolute addresses use SAGE_BASE/SAGE_VA (the module address on Windows, the PE ImageBase under SAGE_HOST); 10 sites.
+3. game_patches.c (SAGE_DAISY): retail-30 start values (g_game, g_config, operand floats, zoom steps, keyboard
+   originals) from baked_layout.h; interpolation treats ratio 2 like 3 and 6; patch_bytes/patch_branch accept a site
+   that already holds the replacement (baked); a failed install returns the hooks to retail-30; sage_discovery_anchor.
+4. runtime.c (SAGE_DAISY): g_runtime starts with the baked layout and config; initialize_runtime_files only logs; the file/ini/DllMain bootstrap (install_bootstrap_hooks, runtime_attach, runtime_proxy_checkpoint) is left out.
