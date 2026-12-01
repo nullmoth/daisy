@@ -1,6 +1,7 @@
 /* DirectInput 8 for 64-bit programs: the system keyboard and mouse, read from the window layer's key state. No game
    controllers are listed. The method tables follow the IDirectInput8 / IDirectInputDevice8 layouts (W and A are the same). */
 #include "w64.h"
+#include "d9/keynames.h"
 #include <stdlib.h>
 #include <string.h>
 #define H WINAPI64
@@ -27,6 +28,17 @@ static H uint32_t state(dobj *d, uint32_t n, uint8_t *o) {
 static H uint32_t data(dobj *d, uint32_t sz, void *o, uint32_t *n, uint32_t f) { if (n) *n = 0; return 0; }   /* nothing buffered */
 static H uint32_t info(dobj *d, uint32_t *i) { if (i && i[0] > 4) memset(i + 1, 0, i[0] - 4); return 0; }
 static H uint32_t poll(dobj *d) { return 1; }   /* DI_NOEFFECT */
+/* key names (C&C-style tooltips "Repair (R)"): GetObjectInfo fills DIDEVICEOBJECTINSTANCE A or W by its size,
+   DIPROP_KEYNAME (MAKEDIPROP(20)) a DIPROPSTRING; the object is a scan code (DIPH_BYOFFSET) or an instance (DIPH_BYID) */
+static int dik_of(dobj *d, uint32_t obj, uint32_t how, uint8_t *dik) {
+    uint32_t k = how == 1 ? obj : how == 2 ? (obj >> 8) & 0xffff : 0x100;
+    if (d->kind != 1 || k > 0xff) return 0;
+    *dik = (uint8_t)k; return 1; }
+static H uint32_t objinfo(dobj *d, uint8_t *o, uint32_t obj, uint32_t how) { uint8_t k; return o && dik_of(d, obj, how, &k) ? pe2_di_objinfo(o, k, 1) : 0x80070057u; }
+static H uint32_t getprop(dobj *d, const void *guid, uint8_t *h) {
+    if ((uintptr_t)guid != 20 || !h) return 0;
+    uint32_t obj, how; uint8_t k; memcpy(&obj, h + 8, 4); memcpy(&how, h + 12, 4);
+    return dik_of(d, obj, how, &k) ? pe2_di_keyname(h, k, 1) : 0x80070002u; }
 static void *dev_vt[32];
 
 /* IDirectInput8 */
@@ -42,6 +54,6 @@ W64(DINPUT8, DirectInput8Create, uint32_t, void *h, uint32_t v, const void *iid,
     if (!di_vt[0]) {
         void *d[11] = {qi, addref, release, create_device, enum_devices, device_status, notimpl, ok, notimpl, notimpl, notimpl}; memcpy(di_vt, d, sizeof d);
         void *e[32] = {qi, addref, release, caps, ok, ok, ok, ok, ok, state, data, ok, ok, ok, notimpl, info};
-        for (int i = 16; i < 32; i++) e[i] = notimpl; e[17] = ok; e[25] = poll; memcpy(dev_vt, e, sizeof e);
+        for (int i = 16; i < 32; i++) e[i] = notimpl; e[17] = ok; e[25] = poll; e[5] = getprop; e[14] = objinfo; memcpy(dev_vt, e, sizeof e);
     }
     if (!o) return 0x80070057u; dobj *d = calloc(1, sizeof *d); d->vt = di_vt; d->ref = 1; *o = d; return 0; }

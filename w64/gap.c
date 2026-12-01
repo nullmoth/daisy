@@ -164,7 +164,6 @@ K(K32GetModuleFileNameExA, uint32_t, void *p, void *m, char *o, uint32_t n) { ui
 /* DEVMODEA = DEVMODEW with 32-byte instead of 64-byte name fields: 220 -> 156 bytes */
 W64(USER32, EnumDisplaySettingsA, int, const char *d, uint32_t i, uint8_t *m) { uint16_t dn[64]; uint8_t w[220] = {0}; *(uint16_t *)(w + 68) = 220; H int (*g)(const uint16_t *, uint32_t, uint8_t *) = w64_native_fn("USER32.dll", "EnumDisplaySettingsW"); if (!g(aw(d, dn, 64), i, w)) return 0;
     for (int k = 0; k < 32; k++) m[k] = (uint8_t)((uint16_t *)w)[k]; memcpy(m + 32, w + 64, 38); for (int k = 0; k < 32; k++) m[70 + k] = (uint8_t)((uint16_t *)(w + 102))[k]; memcpy(m + 102, w + 166, 54); *(uint16_t *)(m + 36) = 156; return 1; }
-W64(USER32, GetKeyNameTextA, int, int32_t l, char *o, int n) { uint16_t w[256]; H int (*g)(int32_t, uint16_t *, int) = w64_native_fn("USER32.dll", "GetKeyNameTextW"); int k = g(l, w, 256), i = 0; for (; i < k && i + 1 < n; i++) o[i] = (char)w[i]; if (n > 0) o[i] = 0; return i; }
 W64(USER32, GetPriorityClipboardFormat, int, uint32_t *f, int n) { return 0; }   /* the clipboard holds none of them */
 W64(GDI32, ExtEscape, int, void *d, int e, int ni, const void *in, int no, void *out) { return 0; }   /* escape not implemented by this device */
 W64(ADVAPI32, RegCreateKeyExA, int32_t, void *k, const char *s, uint32_t r, char *c, uint32_t o, uint32_t sam, void *sa, void **out, uint32_t *d) { if (out) *out = 0; return 5; }
@@ -188,8 +187,6 @@ K(GetOverlappedResultEx, int, void *h, uint64_t *o, uint32_t *n, uint32_t t, int
 K(CreateProcessA, int, const char *a, char *c, void *pa, void *ta, int i, uint32_t f, void *e, const char *d, void *si, void *pi) { err(2); return 0; }   /* no Windows programs are started from here */
 K(DebugActiveProcess, int, uint32_t p) { err(5); return 0; }
 K(GetSystemDefaultLCID, uint32_t, void) { return 0x409; }
-W64(USER32, ToAscii, int, uint32_t vk, uint32_t sc, const uint8_t *ks, uint16_t *o, uint32_t f) { uint16_t w[4] = {0}; H int (*g)(uint32_t, uint32_t, const uint8_t *, uint16_t *, int, uint32_t) = w64_native_fn("USER32.dll", "ToUnicode");
-    int n = g ? g(vk, sc, ks, w, 4, f) : 0; if (n <= 0) return n; uint8_t *b = (uint8_t *)o; int k = 0; for (int i = 0; i < n && i < 2; i++) b[k++] = w[i] < 256 ? (uint8_t)w[i] : '?'; return k; }
 W64(USER32, SetClipboardViewer, void *, void *w) { return 0; }   /* no previous viewer in the chain */
 W64(USER32, ChangeClipboardChain, int, void *a, void *b) { return 1; }
 /* HID game devices: none are listed by SetupDi, so these are only asked about handles that do not exist */

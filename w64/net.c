@@ -46,8 +46,9 @@ static int away(const uint8_t *a) { if (!w64_offline || !a) return 0; uint16_t f
 WS(socket, uint64_t, int a, int t, int p) { int s = socket(a == 23 ? AF_INET6 : a, t, p); if (s < 0) { g_e = mape(errno); return ~0ull; } int one = 1; setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, 4); return s + 0x100; }
 WS(WSASocketW, uint64_t, int a, int t, int p, void *i, uint32_t g, uint32_t f) { return w_wsock32_socket(a, t, p); }
 WS(WSASocketA, uint64_t, int a, int t, int p, void *i, uint32_t g, uint32_t f) { return w_wsock32_socket(a, t, p); }
-WS(closesocket, int, uint64_t s) { pthread_mutex_lock(&g_m); int i = slot(FD(s), 0); if (i >= 0) g_s[i].fd = 0; pthread_mutex_unlock(&g_m); return rc(close(FD(s))); }
-WS(bind, int, uint64_t s, const uint8_t *a, int n) { struct sockaddr_storage m; int l = toM(a, n, &m); return rc(bind(FD(s), (void *)&m, l)); }
+#include "../runtime/udp_bind.h"
+WS(closesocket, int, uint64_t s) { pe2_udp_closed(FD(s)); pthread_mutex_lock(&g_m); int i = slot(FD(s), 0); if (i >= 0) g_s[i].fd = 0; pthread_mutex_unlock(&g_m); return rc(close(FD(s))); }
+WS(bind, int, uint64_t s, const uint8_t *a, int n) { struct sockaddr_storage m; int l = toM(a, n, &m); pe2_udp_bind_fix(FD(s), &m); return rc(bind(FD(s), (void *)&m, l)); }
 WS(connect, int, uint64_t s, const uint8_t *a, int n) { if (away(a)) { g_e = 10050; return -1; } struct sockaddr_storage m; int l = toM(a, n, &m); int r = connect(FD(s), (void *)&m, l); if (r < 0) { g_e = mape(errno); pthread_mutex_lock(&g_m); int i = slot(FD(s), 1); if (i >= 0) { g_s[i].conn = 1; g_s[i].armed |= g_s[i].want & 0x10; } pthread_mutex_unlock(&g_m); } return r; }
 WS(listen, int, uint64_t s, int n) { pthread_mutex_lock(&g_m); int i = slot(FD(s), 1); if (i >= 0) g_s[i].lis = 1; pthread_mutex_unlock(&g_m); return rc(listen(FD(s), n)); }
 WS(accept, uint64_t, uint64_t s, uint8_t *a, int *n) { struct sockaddr_storage m; socklen_t l = sizeof m; int r = accept(FD(s), (void *)&m, &l); int e = errno; rearm(FD(s), 8); if (r < 0) { g_e = mape(e); return ~0ull; } int one = 1; setsockopt(r, SOL_SOCKET, SO_NOSIGPIPE, &one, 4); toW(&m, l, a, n); return r + 0x100; }
@@ -69,7 +70,7 @@ WS(setsockopt, int, uint64_t s, int l, int o, const void *v, int n) { int x = 0;
     if (l == 6) { if (o == 3) o = 0x10; else if (o == 17) o = 0x101; else if (o == 16) o = 0x102; return rc(setsockopt(FD(s), 6, o, &x, 4)); }
     return rc(setsockopt(FD(s), l, o, v, n)); }
 WS(getsockopt, int, uint64_t s, int l, int o, void *v, int *n) { if (l == 0xffff && (o == 0x1005 || o == 0x1006)) { struct timeval t; socklen_t k = sizeof t; int r = rc(getsockopt(FD(s), l, o, &t, &k)); int ms = (int)(t.tv_sec * 1000 + t.tv_usec / 1000); memcpy(v, &ms, 4); *n = 4; return r; } int x = 0; socklen_t k = 4; int r = rc(getsockopt(FD(s), l, o, &x, &k)); if (l == 0xffff && o == 0x1007 && x) x = mape(x); if (*n >= 4) { memcpy(v, &x, 4); *n = 4; } else if (*n) { *(uint8_t *)v = x; *n = 1; } return r; }
-WS(getsockname, int, uint64_t s, uint8_t *a, int *n) { struct sockaddr_storage m; socklen_t l = sizeof m; int r = rc(getsockname(FD(s), (void *)&m, &l)); if (!r) toW(&m, l, a, n); return r; }
+WS(getsockname, int, uint64_t s, uint8_t *a, int *n) { struct sockaddr_storage m; socklen_t l = sizeof m; int r = rc(getsockname(FD(s), (void *)&m, &l)); if (!r) { pe2_udp_name_fix(FD(s), &m); toW(&m, l, a, n); } return r; }
 WS(getpeername, int, uint64_t s, uint8_t *a, int *n) { struct sockaddr_storage m; socklen_t l = sizeof m; int r = rc(getpeername(FD(s), (void *)&m, &l)); if (!r) toW(&m, l, a, n); return r; }
 typedef struct { uint32_t n; uint64_t s[64]; } wset;
 static int pl(struct pollfd *p, int n, int ms) { int r; do r = poll(p, n, ms); while (r < 0 && errno == EINTR); return r; }
@@ -95,7 +96,8 @@ WS(inet_ntoa, char *, uint32_t a) { struct in_addr i = {a}; return inet_ntoa(i);
 WS(inet_pton, int, int f, const char *s, void *o) { return inet_pton(f == 23 ? AF_INET6 : f, s, o); }
 WS(inet_ntop, const char *, int f, const void *a, char *o, uint64_t n) { return inet_ntop(f == 23 ? AF_INET6 : f, a, o, (socklen_t)n); }
 /* the fixed name GetComputerName gives, never the Mac's own: games log it and send it to servers */
-WS(gethostname, int, char *o, int n) { if (!o || n < 4) { g_e = 10014; return -1; } strcpy(o, "MAC"); return 0; }
+#include "../runtime/machine_id.h"
+WS(gethostname, int, char *o, int n) { char m[16]; pe2_machine_name(m, sizeof m); if (!o || n <= (int)strlen(m)) { g_e = 10014; return -1; } strcpy(o, m); return 0; }
 typedef struct { char *name, **al; int16_t ty, len; char **ad; } whost;
 static whost *hst(struct hostent *h) { static __thread whost w; if (!h) { g_e = 11001; return 0; } w.name = h->h_name; w.al = h->h_aliases; w.ty = h->h_addrtype == AF_INET6 ? 23 : h->h_addrtype; w.len = h->h_length; w.ad = h->h_addr_list; return &w; }
 WS(gethostbyname, whost *, const char *n) { if (w64_offline && n && strcmp(n, "localhost")) { g_e = 11001; return 0; } return hst(gethostbyname(n)); }
