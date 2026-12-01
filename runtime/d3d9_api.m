@@ -29,24 +29,80 @@ COM(IDirect3D9, Release, 1) { return --((uint32_t *)P(a[0]))[CO_REF]; }
 COM(IDirect3D9, GetAdapterCount, 1) { return 1; }
 COM(IDirect3D9, GetAdapterIdentifier, 4) {
     uint8_t *id = P(a[3]); memset(id, 0, 1100);
-    strcpy((char *)id, "nv4_disp.dll"); strcpy((char *)id + 512, "NVIDIA GeForce 7800 GTX"); strcpy((char *)id + 1024, "\\\\.\\DISPLAY1");
-    /* DriverVersion 6.14.10.8198 (ForceWare 81.98): LowPart = 10 << 16 | 8198, HighPart = 6 << 16 | 14.
-       The demo asks for at least the 77.30 driver it shipped with and shows an "update your driver" box below that. */
-    uint32_t *v = (uint32_t *)(id + 1056); v[0] = (10u << 16) | 8198; v[1] = (6u << 16) | 14;
-    v[2] = 0x10de; v[3] = 0x0091; v[4] = 0; v[5] = 0xa1;
+    /* The fastest card of the Direct3D 9 era, so a game's own hardware table (which knows nothing newer: an unknown
+       card gets its lowest settings) offers its highest detail on a Mac GPU that outruns it many times over. */
+    strcpy((char *)id, "nv4_disp.dll"); strcpy((char *)id + 512, "NVIDIA GeForce 8800 GTX"); strcpy((char *)id + 1024, "\\\\.\\DISPLAY1");
+    /* DriverVersion 6.14.11.6921 (ForceWare 169.21): LowPart = 11 << 16 | 6921, HighPart = 6 << 16 | 14.
+       A demo asks for at least the 77.30 driver it shipped with and shows an "update your driver" box below that. */
+    uint32_t *v = (uint32_t *)(id + 1056); v[0] = (11u << 16) | 6921; v[1] = (6u << 16) | 14;
+    v[2] = 0x10de; v[3] = 0x0191; v[4] = 0; v[5] = 0xa2;
     return D3D_OK;
 }
+#include "modes.h"
 static const uint32_t MODES[][2] = {{640,480},{800,600},{1024,768},{1152,864},{1280,720},{1280,768},{1280,800},{1280,960},
                                     {1280,1024},{1360,768},{1440,900},{1600,900},{1600,1200},{1680,1050},{1920,1080}};
-#define NMODES (sizeof MODES / sizeof *MODES)
-COM(IDirect3D9, GetAdapterModeCount, 3) { return a[2] == 22 || a[2] == 23 ? NMODES : 0; }
-COM(IDirect3D9, EnumAdapterModes, 5) {
-    if (a[3] >= NMODES) return D3DERR_INVALIDCALL;
-    uint32_t *m = P(a[4]); m[0] = MODES[a[3]][0]; m[1] = MODES[a[3]][1]; m[2] = 60; m[3] = a[2]; return D3D_OK;
+/* PE2_ALL_MODES=1: the long list. Modes offered to the program: the list above, every resolution the Mac's main display has (its own mode list, in
+   pixels and in points), its current size, and common large resolutions up to its pixel size. C&C 3 checks the
+   resolution in its settings against this list and, for one it does not find, falls back to a degraded rendering path
+   in which units and buildings are not drawn: with only the sizes up to 1920x1080 and the display's current one listed,
+   2560x1600 on a MacBook Air (whose display runs at 2880x1800 pixels) or 3840x2160 on a MacBook Pro showed the map
+   with no units. A larger mode than the display is scaled down, so modes stop at its pixel size. */
+static uint32_t g_modes[128][2]; static uint32_t g_nmodes;
+static const uint32_t BIG[][2] = {{1920,1200},{2048,1152},{2048,1280},{2304,1440},{2560,1080},{2560,1440},{2560,1600},{2880,1800},
+                                   {3008,1692},{3024,1964},{3200,1800},{3200,2000},{3440,1440},{3456,2234},{3840,1600},{3840,2160},
+                                   {3840,2400},{4096,2304},{4480,2520},{5120,2160},{5120,2880},{6016,3384}};
+static void modes_init(void) {
+    if (g_nmodes) return;
+    if (!getenv("PE2_ALL_MODES")) {     /* full, half and third of the screen's real pixels (modes.h) */
+        CGDisplayModeRef cm = CGDisplayCopyDisplayMode(CGMainDisplayID());
+        uint32_t pw = cm ? (uint32_t)CGDisplayModeGetPixelWidth(cm) : 0, ph = cm ? (uint32_t)CGDisplayModeGetPixelHeight(cm) : 0;
+        if (cm) CGDisplayModeRelease(cm);
+        if (!pw || !ph) { CGRect b = CGDisplayBounds(CGMainDisplayID()); pw = (uint32_t)b.size.width; ph = (uint32_t)b.size.height; }
+        uint32_t m[3][2]; g_nmodes = pe2_screen_modes(pw, ph, m);
+        for (uint32_t i = 0; i < g_nmodes; i++) { g_modes[i][0] = m[i][0]; g_modes[i][1] = m[i][1]; }
+        if (g_nmodes) {
+            if (getenv("PE2_TRACE")) { fprintf(stderr, "d3d: %u display modes offered:", g_nmodes); for (uint32_t i = 0; i < g_nmodes; i++) fprintf(stderr, " %ux%u", g_modes[i][0], g_modes[i][1]); fprintf(stderr, "\n"); }
+            return;
+        }
+    }
+    CGDirectDisplayID dpy = CGMainDisplayID(); CGRect b = CGDisplayBounds(dpy);
+    uint32_t pw = (uint32_t)b.size.width, ph = (uint32_t)b.size.height;
+    uint32_t all[1024][2], n = 0;
+    #define ADD(w, h) do { uint32_t w_ = (w), h_ = (h); if (w_ && h_ && n < 1024) { all[n][0] = w_; all[n][1] = h_; n++; } } while (0)
+    for (size_t i = 0; i < sizeof MODES / sizeof *MODES; i++) ADD(MODES[i][0], MODES[i][1]);
+    CGDisplayModeRef dm = CGDisplayCopyDisplayMode(dpy);
+    if (dm) { uint32_t w = (uint32_t)CGDisplayModeGetPixelWidth(dm), h = (uint32_t)CGDisplayModeGetPixelHeight(dm); ADD(w, h); if (w > pw) pw = w; if (h > ph) ph = h; CGDisplayModeRelease(dm); }
+    ADD((uint32_t)b.size.width, (uint32_t)b.size.height);
+    NSDictionary *opt = @{(id)kCGDisplayShowDuplicateLowResolutionModes: @YES};
+    CFArrayRef ms = CGDisplayCopyAllDisplayModes(dpy, (__bridge CFDictionaryRef)opt);
+    if (ms) { for (CFIndex i = 0; i < CFArrayGetCount(ms); i++) { CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(ms, i);
+        uint32_t w = (uint32_t)CGDisplayModeGetPixelWidth(m), h = (uint32_t)CGDisplayModeGetPixelHeight(m); ADD(w, h); ADD((uint32_t)CGDisplayModeGetWidth(m), (uint32_t)CGDisplayModeGetHeight(m));
+        if (w > pw) pw = w; if (h > ph) ph = h; } CFRelease(ms); }
+    for (size_t i = 0; i < sizeof BIG / sizeof *BIG; i++) if (BIG[i][0] <= pw && BIG[i][1] <= ph) ADD(BIG[i][0], BIG[i][1]);
+    #undef ADD
+    for (uint32_t i = 0; i < n; i++) for (uint32_t j = i + 1; j < n; j++)
+        if (all[j][0] < all[i][0] || (all[j][0] == all[i][0] && all[j][1] < all[i][1])) { uint32_t t0 = all[i][0], t1 = all[i][1]; all[i][0] = all[j][0]; all[i][1] = all[j][1]; all[j][0] = t0; all[j][1] = t1; }
+    for (uint32_t i = 0; i < n && g_nmodes < 128; i++)
+        if (all[i][0] >= 640 && all[i][1] >= 480 && (!g_nmodes || all[i][0] != g_modes[g_nmodes - 1][0] || all[i][1] != g_modes[g_nmodes - 1][1])) { g_modes[g_nmodes][0] = all[i][0]; g_modes[g_nmodes][1] = all[i][1]; g_nmodes++; }
+    if (getenv("PE2_TRACE")) { fprintf(stderr, "d3d: %u display modes offered:", g_nmodes); for (uint32_t i = 0; i < g_nmodes; i++) fprintf(stderr, " %ux%u", g_modes[i][0], g_modes[i][1]); fprintf(stderr, "\n"); }
 }
+COM(IDirect3D9, GetAdapterModeCount, 3) { modes_init(); return a[2] == 22 || a[2] == 23 ? g_nmodes : 0; }
+COM(IDirect3D9, EnumAdapterModes, 5) {
+    modes_init(); if (a[3] >= g_nmodes) return D3DERR_INVALIDCALL;
+    uint32_t *m = P(a[4]); m[0] = g_modes[a[3]][0]; m[1] = g_modes[a[3]][1]; m[2] = 60; m[3] = a[2]; return D3D_OK;
+}
+/* The display's current mode, as Windows reports it: an exclusive-fullscreen device's mode while there is one (the
+   display was switched to it), otherwise the display's own pixels (a Retina screen's native size; its size in points
+   is what the system draws at, not a mode). A game offers resolutions up to this one and may size full-screen
+   effect textures from it: the size in points made it drop native resolution and place such effects off. */
 COM(IDirect3D9, GetAdapterDisplayMode, 3) {
-    CGRect b = CGDisplayBounds(CGMainDisplayID()); uint32_t *m = P(a[2]);
-    m[0] = b.size.width; m[1] = b.size.height; m[2] = 60; m[3] = 22; return D3D_OK;
+    uint32_t *m = P(a[2]); m[2] = 60; m[3] = 22;
+    extern int pe2_d3d_fullscreen_mode(uint32_t *w, uint32_t *h);
+    if (pe2_d3d_fullscreen_mode(&m[0], &m[1])) return D3D_OK;
+    CGDirectDisplayID dpy = CGMainDisplayID(); CGDisplayModeRef dm = CGDisplayCopyDisplayMode(dpy);
+    if (dm) { m[0] = (uint32_t)CGDisplayModeGetPixelWidth(dm); m[1] = (uint32_t)CGDisplayModeGetPixelHeight(dm); CGDisplayModeRelease(dm); }
+    else { CGRect b = CGDisplayBounds(dpy); m[0] = b.size.width; m[1] = b.size.height; }
+    return D3D_OK;
 }
 COM(IDirect3D9, CheckDeviceType, 6) { return D3D_OK; }
 static int fmt_ok(uint32_t f) {
@@ -65,9 +121,16 @@ COM(IDirect3D9, CheckDeviceFormat, 7) {
     return r;
 }
 /* (this, adapter, devtype, format, windowed, type, pQualityLevels) */
+/* NONMASKABLE (quality 0-3), 2x and 4x are offered and served with FXAA at present (d3d9_post.m): surfaces stay single-sample, so a game's
+   anti-aliasing option smooths edges without multisampled targets (d3d9_device.m aa_wanted) */
+int pe2_d3d_ms_queried;   /* the game checked for multisampling: its own anti-aliasing option decides (d3d_aa_choice) */
 COM(IDirect3D9, CheckDeviceMultiSampleType, 7) {
-    if (a[6]) *(uint32_t *)P(a[6]) = 1;
-    return a[5] == 0 ? D3D_OK : D3DERR_NOTAVAILABLE;      /* no MSAA yet: offer none */
+    if (a[5]) pe2_d3d_ms_queried = 1;
+    /* type 1 (NONMASKABLE) is what C&C 3 asks for, with a quality level it chooses from the count given here */
+    if (a[6]) *(uint32_t *)P(a[6]) = a[5] == 1 ? 4 : 1;
+    uint32_t r = a[5] <= 2 || a[5] == 4 ? D3D_OK : D3DERR_NOTAVAILABLE;
+    if (getenv("PE2_TRACE")) fprintf(stderr, "d3d: CheckDeviceMultiSampleType format %#x windowed %u type %u -> %s\n", a[3], a[4], a[5], r ? "no" : "ok");
+    return r;
 }
 COM(IDirect3D9, CheckDepthStencilMatch, 6) { return D3D_OK; }
 COM(IDirect3D9, CheckDeviceFormatConversion, 5) { return D3D_OK; }

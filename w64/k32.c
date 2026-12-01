@@ -464,13 +464,14 @@ K(lstrcatW, uint16_t *, uint16_t *d, const uint16_t *s) { uint16_t *p = d; while
 K(lstrcpyW, uint16_t *, uint16_t *d, const uint16_t *s) { uint16_t *p = d; while ((*p++ = *s++)) ; return d; }
 K(lstrcmpW, int, const uint16_t *a, const uint16_t *b) { return cmpw(a, -1, b, -1, 0) - 2; }
 K(lstrcmpiW, int, const uint16_t *a, const uint16_t *b) { return cmpw(a, -1, b, -1, 1) - 2; }
-K(GetComputerNameExW, int, int t, uint16_t *o, uint32_t *n) { const char *c = "MAC"; if (!o || *n < 4) { *n = 4; err(234); return 0; } for (int i = 0; i < 4; i++) o[i] = c[i]; *n = 3; return 1; }
+#include "../runtime/machine_id.h"
+K(GetComputerNameExW, int, int t, uint16_t *o, uint32_t *n) { char c[16]; pe2_machine_name(c, sizeof c); uint32_t k = (uint32_t)strlen(c); if (!o || *n <= k) { *n = k + 1; err(234); return 0; } for (uint32_t i = 0; i <= k; i++) o[i] = (uint8_t)c[i]; *n = k; return 1; }
 K(GetComputerNameW, int, uint16_t *o, uint32_t *n) { return w_KERNEL32_GetComputerNameExW(0, o, n); }
 K(NtQueryVolumeInformationFile, uint32_t, void *h, void *io, void *b, uint32_t n, int c) { return 0xc0000002u; }
 K(GetTickCountPrecise, uint64_t, void) { return 0; }
 
 K(GetDiskFreeSpaceW, int, const void *p, uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d) { *a = 8; *b = 512; *c = *d = 2000000; return 1; }
-K(GetVolumeInformationW, int, const void *r, uint16_t *n, uint32_t nn, uint32_t *s, uint32_t *m, uint32_t *f, uint16_t *fs, uint32_t fn) { if (n && nn) n[0] = 0; if (s) *s = 1; if (m) *m = 255; if (f) *f = 6; return 1; }
+K(GetVolumeInformationW, int, const void *r, uint16_t *n, uint32_t nn, uint32_t *s, uint32_t *m, uint32_t *f, uint16_t *fs, uint32_t fn) { if (n && nn) n[0] = 0; if (s) *s = pe2_machine_serial(); if (m) *m = 255; if (f) *f = 6; return 1; }
 K(DeviceIoControl, int, void *h, uint32_t c, void *a, uint32_t b, void *d, uint32_t e, uint32_t *r, void *o) { err(1); return 0; }
 K(CreateHardLinkW, int, const void *a, const void *b, void *s) { err(1); return 0; }
 K(GetSystemDefaultLangID, uint16_t, void) { return 0x409; }
