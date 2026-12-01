@@ -16,7 +16,7 @@ cat > "$app/Contents/Info.plist" <<PL
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>0.1</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
-<key>NSHighResolutionCapable</key><false/>
+<key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PL
 codesign -s - --force "$app" 2>/dev/null || true

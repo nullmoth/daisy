@@ -6,6 +6,8 @@
  * draw or clear for the bound targets and closes when targets change, an upload needs a blit, or the frame ends.
  */
 #include "d3d9_priv.h"
+#include <math.h>
+#import <AppKit/AppKit.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,6 +20,11 @@ __attribute__((weak)) int pe2_present_surface(CAMetalLayer *ly, id<MTLTexture> s
 void pe2_window_size(gp h, int *cw, int *ch);
 void pe2_d3d_caps(uint32_t *c);
 device *g_dev;
+/* the mode of an exclusive-fullscreen device, if there is one (the adapter's display mode: d3d9_api.m) */
+int pe2_d3d_fullscreen_mode(uint32_t *w, uint32_t *h) {
+    if (!g_dev || g_dev->pp[8] || !g_dev->pp[0] || !g_dev->pp[1]) return 0;
+    *w = g_dev->pp[0]; *h = g_dev->pp[1]; return 1;
+}
 
 /* ---------------- formats (unsupported packed 16-bit formats are widened to BGRA8 on upload) ---------------- */
 #define SWZ(r, g, b, a) {MTLTextureSwizzle##r, MTLTextureSwizzle##g, MTLTextureSwizzle##b, MTLTextureSwizzle##a}
@@ -118,9 +125,21 @@ void cmd_begin(device *d) {
         atomic_store(&dd->done, id_);
     }];
 }
-void enc_end(device *d) { if (d->enc) { [d->enc endEncoding]; [d->enc release]; d->enc = nil; } }
+void enc_end(device *d) {
+    if (d->enc) { [d->enc endEncoding]; [d->enc release]; d->enc = nil; }
+    if (d->blit) { [d->blit endEncoding]; [d->blit release]; d->blit = nil; }
+}
+/* texture uploads share one blit pass until the next draw or other GPU work: a game that fills thousands of textures
+   in a row (loading, or recreating its resources after Reset) made one pass and one command-buffer break each */
+static id<MTLBlitCommandEncoder> blit_enc(device *d) {
+    if (d->blit) return d->blit;
+    enc_end(d); cmd_begin(d);
+    d->blit = [[d->cmd blitCommandEncoder] retain];
+    return d->blit;
+}
 void cmd_commit(device *d, int wait) {
     enc_end(d);
+    if (d->upcmd) { [d->upblit endEncoding]; [d->upblit release]; d->upblit = nil; [d->upcmd commit]; [d->upcmd release]; d->upcmd = nil; }
     if (!d->cmd) return;
     [d->cmd commit];
     if (wait) [d->cmd waitUntilCompleted];
@@ -128,8 +147,10 @@ void cmd_commit(device *d, int wait) {
 }
 static void wait_for(device *d, uint64_t id_) {
     if (id_ == 0 || atomic_load(&d->done) >= id_) return;
+    double t0 = CACurrentMediaTime(); d->n_wait++;
     if (d->cmd && id_ >= d->submit) { cmd_commit(d, 0); }
     while (atomic_load(&d->done) < id_) usleep(100);
+    d->t_wait += CACurrentMediaTime() - t0;
 }
 
 /* ---------------- textures ---------------- */
@@ -189,6 +210,11 @@ static res *surface_for(res *t, uint32_t level, uint32_t face) {
 static res *surf_create(device *d, uint32_t w, uint32_t h, uint32_t fmt, uint32_t usage) {
     res *t = tex_create(d, K_TEX, w, h, 1, 1, usage, fmt, 0);
     if (!t) return 0;
+    /* a standalone surface (CreateOffscreenPlainSurface, CreateRenderTarget, CreateDepthStencilSurface) is a one-level
+       texture the program never sees: only the surface holds a reference, so releasing it frees both. The hidden
+       texture kept the reference it was made with, and no surface of this kind was ever freed: C&C 3's LAN lobby makes
+       and drops hundreds a second and ran the low memory out in two minutes */
+    t->ref = 0;
     res *s = surface_for(t, 0, 0); s->ref = 1;
     return s;
 }
@@ -211,7 +237,7 @@ static uint8_t *lock_sub(device *d, res *t, uint32_t l, uint32_t face, uint32_t 
     uint32_t i = face * t->levels + l, pitch, rows; level_pitch(t, l, &pitch, &rows);
     uint32_t w, h, dd; level_dims(t, l, &w, &h, &dd);
     if (!t->shadow[i]) { t->shadow[i] = SH_ALLOC(pitch * rows * dd); t->pitch[i] = pitch; t->slice[i] = pitch * rows; }
-    if (t->gpu_dirty) readback(d, t, l, face);
+    if (t->gpu_dirty) { @autoreleasepool { readback(d, t, l, face); } }
     *pitch_out = pitch; if (slice_out) *slice_out = pitch * rows;
     return t->shadow[i];
 }
@@ -228,21 +254,59 @@ static void convert_row(const fmtinfo *fi, const uint8_t *src, uint8_t *dst, uin
         dst[4 * x] = b; dst[4 * x + 1] = g; dst[4 * x + 2] = r; dst[4 * x + 3] = a;
     }
 }
-static void upload_sub(device *d, res *t, uint32_t l, uint32_t face) {
+/* copy level l (face) from its CPU copy to the GPU texture; rc (left, top, right, bottom in pixels), when given, limits
+   it to that rectangle. A game that redraws a large texture in small pieces (C&C 3 rebuilds its map textures cell by
+   cell after a Reset) locks a small rectangle each time; uploading the whole level for each made thousands of uploads of
+   megabytes, and coming back to the game took minutes */
+static uint64_t g_up_n, g_up_bytes;   /* uploads since the last frame-rate line */
+static void upload_sub_rect_(device *d, res *t, uint32_t l, uint32_t face, const int32_t *rc);
+static void upload_sub_rect(device *d, res *t, uint32_t l, uint32_t face, const int32_t *rc) {
+    double t0 = CACurrentMediaTime(); upload_sub_rect_(d, t, l, face, rc); d->t_up += CACurrentMediaTime() - t0;
+}
+static void upload_sub_rect_(device *d, res *t, uint32_t l, uint32_t face, const int32_t *rc) {
     uint32_t i = face * t->levels + l, pitch, rows; level_pitch(t, l, &pitch, &rows);
     uint32_t w, h, dd; level_dims(t, l, &w, &h, &dd);
-    if (!t->shadow[i] || t->fi->depth) return;
-    uint32_t dpitch = t->fi->cv ? w * 4 : pitch;
-    id<MTLBuffer> b = [d->dev newBufferWithLength:dpitch * rows * dd options:MTLResourceStorageModeShared];
-    if (t->fi->cv) { for (uint32_t z = 0; z < dd; z++) for (uint32_t y = 0; y < rows; y++) convert_row(t->fi, t->shadow[i] + z * pitch * rows + y * pitch, (uint8_t *)b.contents + z * dpitch * rows + y * dpitch, w); }
-    else memcpy(b.contents, t->shadow[i], pitch * rows * dd);
-    enc_end(d); cmd_begin(d);
-    id<MTLBlitCommandEncoder> be = [d->cmd blitCommandEncoder];
-    [be copyFromBuffer:b sourceOffset:0 sourceBytesPerRow:dpitch sourceBytesPerImage:t->kind == K_VOL ? dpitch * rows : 0 sourceSize:MTLSizeMake(w, h, dd)
-             toTexture:t->tex destinationSlice:face destinationLevel:l destinationOrigin:MTLOriginMake(0, 0, 0)];
+    if (!t->shadow[i] || t->fi->depth || !t->tex) return;
+    uint32_t blk = t->fi->block == 4 ? 4 : 1, x0 = 0, y0 = 0, x1 = w, y1 = h;
+    if (rc && dd == 1) {
+        int32_t a = rc[0], b = rc[1], c = rc[2], e = rc[3];
+        if (a < 0) a = 0; if (b < 0) b = 0; if (c > (int32_t)w) c = w; if (e > (int32_t)h) e = h;
+        if (a >= c || b >= e) return;
+        x0 = a / blk * blk; y0 = b / blk * blk; x1 = c; y1 = e;
+    }
+    uint32_t bx0 = x0 / blk, by0 = y0 / blk, bx1 = (x1 + blk - 1) / blk, by1 = (y1 + blk - 1) / blk;   /* in blocks (pixels when blk is 1) */
+    uint32_t nrow = by1 - by0, spitch = t->fi->cv ? (x1 - x0) * 4 : (bx1 - bx0) * t->fi->bpp, size = spitch * nrow * dd;
+    /* staged in this frame's transient ring (reused once the GPU is done with the frame); only an upload too big for
+       it gets a buffer of its own */
+    id<MTLBuffer> b, own = nil; uint8_t *dst; uint32_t off = 0;
+    if (size <= (8u << 20)) { void *p; off = ring_alloc(d, size, 256, &p, &b); dst = p; }
+    else { own = b = [d->dev newBufferWithLength:size options:MTLResourceStorageModeShared]; dst = b.contents; }
+    for (uint32_t z = 0; z < dd; z++) for (uint32_t y = 0; y < nrow; y++) {
+        const uint8_t *src = t->shadow[i] + z * pitch * rows + (by0 + y) * pitch + bx0 * t->fi->bpp;
+        uint8_t *o = dst + z * spitch * nrow + y * spitch;
+        if (t->fi->cv) convert_row(t->fi, src, o, x1 - x0); else memcpy(o, src, spitch);
+    }
+    g_up_n++; g_up_bytes += size;
+    /* A texture the open command buffer has not used is filled ahead of it, in a command buffer committed just before
+       (the GPU runs them in that order), so the render pass goes on. C&C 3 updates thousands of small textures between
+       draws in some scenes; each ended the pass, and the next one reloaded the whole 3456x2234 colour and depth
+       targets: the game stalled for seconds (4.7 fps, sound breaking up). A texture already used by this command buffer
+       is updated in order inside it, as before. */
+    id<MTLBlitCommandEncoder> be;
+    cmd_begin(d);
+    if (t->use_seq != d->submit) {
+        if (!d->upcmd) { d->upcmd = [[d->q commandBuffer] retain]; d->upblit = [[d->upcmd blitCommandEncoder] retain]; }
+        be = d->upblit; d->n_preup++;
+    } else { if (d->enc) d->n_break++; be = blit_enc(d); }
+    [be copyFromBuffer:b sourceOffset:off sourceBytesPerRow:spitch sourceBytesPerImage:t->kind == K_VOL ? spitch * nrow : 0 sourceSize:MTLSizeMake(x1 - x0, y1 - y0, dd)
+             toTexture:t->tex destinationSlice:face destinationLevel:l destinationOrigin:MTLOriginMake(x0, y0, 0)];
     if ((t->usage & 0x400) && l == 0 && t->levels > 1) [be generateMipmapsForTexture:t->tex];
-    [be endEncoding];
-    [b release];
+    [own release];
+}
+static void upload_sub(device *d, res *t, uint32_t l, uint32_t face) { upload_sub_rect(d, t, l, face, 0); }
+/* UnlockRect: the rectangle LockRect named, or the whole level */
+static void unlock_upload(device *d, res *t, uint32_t l, uint32_t face) {
+    upload_sub_rect(d, t, l, face, t->lk_part && t->lk_sub == face * t->levels + l ? t->lk_rect : 0); t->lk_part = 0;
 }
 
 /* ---------------- buffers ---------------- */
@@ -252,10 +316,17 @@ static backing *bk_new(device *d, uint32_t size) {
         if (b->size >= size && b->size <= size * 2 + 4096 && b->last_use <= atomic_load(&d->done)) { *pp = b->next; b->next = 0; return b; }
     }
     backing *b = calloc(1, sizeof *b);
-    b->size = (size + 0xfff) & ~0xfffu;
-    b->mem = P(pages_alloc(b->size));
-    if (!b->mem) { fprintf(stderr, "d3d: out of low memory for a %u byte buffer\n", size); free(b); return 0; }
+    /* Metal wraps memory without copying only at the GPU's page size (16 KB on Apple silicon, whatever page size this
+       process sees), start and length; the low heap hands out 4 KB pages, so take a little more and give back the ends.
+       A buffer that could not be wrapped had no Metal buffer, and its draws were dropped */
+    b->size = (size + 0x3fff) & ~0x3fffu;
+    uint32_t raw = pages_alloc(b->size + 0x3000), at = (raw + 0x3fff) & ~0x3fffu;
+    if (!raw) { fprintf(stderr, "d3d: out of low memory for a %u byte buffer\n", size); free(b); return 0; }
+    if (at > raw) pages_free(raw, at - raw);
+    if (raw + 0x3000 > at) pages_free(at + b->size, raw + 0x3000 - at);
+    b->mem = P(at);
     b->buf = [d->dev newBufferWithBytesNoCopy:b->mem length:b->size options:MTLResourceStorageModeShared deallocator:nil];
+    if (!b->buf) fprintf(stderr, "d3d: Metal refused a %u byte buffer at %#x\n", b->size, at);
     return b;
 }
 static void bk_retire(device *d, backing *b) { b->next = d->free_bk; d->free_bk = b; }
@@ -284,7 +355,7 @@ static const char *DEV_M[] = {"QueryInterface","AddRef","Release","TestCooperati
 static uint32_t g_dev_vt;
 
 static void state_defaults(device *d) {
-    dstate *s = &d->s; memset(s, 0, sizeof *s);
+    dstate *s = &d->s; memset(s, 0, sizeof *s); d->cgen++;
     uint32_t *rs = s->rs;
     rs[7] = d->pp[9] ? 1 : 0; rs[8] = 3; rs[9] = 2; rs[14] = 1; rs[16] = 1; rs[19] = 2; rs[20] = 1; rs[22] = 3; rs[23] = 4;
     rs[25] = 8; rs[37] = u_of(1.0f); rs[38] = u_of(1.0f); rs[53] = rs[54] = rs[55] = 1; rs[56] = 8;
@@ -312,15 +383,22 @@ static void make_backbuffer(device *d) {
     d->bb = surf_create(d, w, h, f, 1);
     d->ds_auto = d->pp[9] ? surf_create(d, w, h, d->pp[10], 2) : 0;
     d->rt[0] = d->bb; d->ds = d->ds_auto;
-    d->layer.drawableSize = CGSizeMake(w, h); [CATransaction flush];   /* this thread never sleeps in a run loop: send the change now */
+    d->layer.drawableSize = CGSizeMake(w, h); [CATransaction flush];   /* this thread never sleeps in a run loop: send the change now;
+                                                                        present() enlarges it to the screen's pixels for MetalFX */
     extern void pe2_set_mode(gp, int, int);
     if (!d->pp[8]) pe2_set_mode(d->hwnd, w, h);      /* exclusive fullscreen: the display is now this mode */
+    else pe2_set_mode(d->hwnd, 0, 0);               /* windowed (again, after a Reset)  */
     set_default_viewport(d);
+}
+/* FXAA at present: on by default; off when the game checked for multisampling and chose none (d3d_aa_choice) */
+static int aa_wanted(device *d) {
+    extern int pe2_d3d_ms_queried;   /* the game asked CheckDeviceMultiSampleType (d3d9_api.m) */
+    return d3d_aa_choice(getenv("PE2_AA"), d->pp[4], pe2_d3d_ms_queried);
 }
 COM(IDirect3D9, CreateDevice, 7) {
     @autoreleasepool {
         uint32_t ppv[14]; gp ph = pp_in(ppv, P(a[5])); uint32_t *pp = ppv;
-        fprintf(stderr, "d3d: CreateDevice %ux%u fmt %u windowed %u depth %u/%u\n", pp[0], pp[1], pp[2], pp[8], pp[9], pp[10]);
+        fprintf(stderr, "d3d: CreateDevice %ux%u fmt %u windowed %u depth %u/%u ms %u/%u\n", pp[0], pp[1], pp[2], pp[8], pp[9], pp[10], pp[4], pp[5]);
         device *d = calloc(1, sizeof *d); g_dev = d;
         d->dev = MTLCreateSystemDefaultDevice(); d->q = [d->dev newCommandQueue];
         memcpy(d->pp, pp, 56); d->hwnd = ph ? ph : a[3];
@@ -333,6 +411,9 @@ COM(IDirect3D9, CreateDevice, 7) {
         d->libs = [NSMutableDictionary new]; d->pipes = [NSMutableDictionary new]; d->dss = [NSMutableDictionary new];
         d->samplers = [NSMutableDictionary new]; d->fvfdecls = [NSMutableDictionary new];
         for (int i = 0; i < 3; i++) d->ring[i] = [d->dev newBufferWithLength:32u << 20 options:MTLResourceStorageModeShared];
+        d3d_warm_pipelines(d);
+        d->post = d3d_post_new(d->dev);
+        d->aa = aa_wanted(d);
         cmd_begin(d);
         make_backbuffer(d);
         state_defaults(d);
@@ -349,8 +430,25 @@ COM(IDirect3D9, CreateDevice, 7) {
 COM(IDirect3DDevice9, QueryInterface, 3) { PUTOBJ(a[2], a[0]); return 0; }
 COM(IDirect3DDevice9, AddRef, 1) { return ++((uint32_t *)P(a[0]))[CO_REF]; }
 COM(IDirect3DDevice9, Release, 1) { uint32_t *o = P(a[0]); return o[CO_REF] ? --o[CO_REF] : 0; }
-COM(IDirect3DDevice9, TestCooperativeLevel, 1) { return D3D_OK; }
-COM(IDirect3DDevice9, GetAvailableTextureMem, 1) { return 256u << 20; }
+/* A lost device, as Windows makes one: an exclusive-fullscreen device (Windowed = FALSE) is lost while its program is
+   not the active one (Command-Tab, another Space). TestCooperativeLevel and Present then say D3DERR_DEVICELOST and Reset
+   fails the same way; once the program is active again they say D3DERR_DEVICENOTRESET until it calls Reset. A game
+   releases its D3DPOOL_DEFAULT resources on the first and creates them again after the Reset: without these answers it
+   went on drawing with what it had just released. A windowed device is never lost. */
+#define D3DERR_DEVICELOST     0x88760868u
+#define D3DERR_DEVICENOTRESET 0x88760869u
+static int g_lost;
+static uint32_t dev_state(device *d) {
+    if (!d || d->pp[8]) return D3D_OK;
+    /* lost while the program is not active, as on Windows: a game releases its resources on its own deactivation and
+       makes them again only through this cycle (answering "not lost" while it was merely covered crashed it). Coming
+       back to the fullscreen window's Space activates the program again (w64/win.h), as switching to a fullscreen
+       game does on Windows; without that it stayed lost and drew nothing. */
+    if (!NSApp.isActive) { if (!g_lost && getenv("PE2_TRACE")) fprintf(stderr, "d3d: device lost (program inactive)\n"); g_lost = 1; return D3DERR_DEVICELOST; }
+    return g_lost ? D3DERR_DEVICENOTRESET : D3D_OK;
+}
+COM(IDirect3DDevice9, TestCooperativeLevel, 1) { return dev_state(g_dev); }
+COM(IDirect3DDevice9, GetAvailableTextureMem, 1) { return 768u << 20; }   /* the GeForce 8800 GTX the adapter reports */
 COM(IDirect3DDevice9, EvictManagedResources, 1) { return D3D_OK; }
 extern uint32_t pe2_d3d9_obj;
 COM(IDirect3DDevice9, GetDirect3D, 2) { PUTOBJ(a[1], pe2_d3d9_obj); if (pe2_d3d9_obj) ((uint32_t *)P(pe2_d3d9_obj))[CO_REF]++; return pe2_d3d9_obj ? D3D_OK : D3DERR_INVALIDCALL; }
@@ -401,11 +499,13 @@ static int g_frames; static double g_t0;
    This is the frame the game rendered, not a photo of the screen. */
 #import <ImageIO/ImageIO.h>
 #import <CoreServices/CoreServices.h>
-static void dump_frame(device *d, uint64_t n) {
-    res *bt = d->bb->parent; uint32_t w = bt->w, h = bt->h;
+/* PE2_SHOT_FINAL=1: the picture as shown (after FXAA and upscaling, d3d9_post.m) instead of the back buffer */
+static int g_shot_final_due;
+static void dump_tex(device *d, id<MTLTexture> tex, uint64_t n) {
+    uint32_t w = (uint32_t)tex.width, h = (uint32_t)tex.height;
     id<MTLBuffer> b = [d->dev newBufferWithLength:w * h * 4 options:MTLResourceStorageModeShared];
     id<MTLBlitCommandEncoder> be = [d->cmd blitCommandEncoder];
-    [be copyFromTexture:bt->tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
+    [be copyFromTexture:tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
                toBuffer:b destinationOffset:0 destinationBytesPerRow:w * 4 destinationBytesPerImage:w * h * 4];
     [be endEncoding];
     cmd_commit(d, 1); cmd_begin(d);
@@ -419,17 +519,61 @@ static void dump_frame(device *d, uint64_t n) {
     CFRelease(dst); CFRelease(url); CGImageRelease(img); CGContextRelease(ctx); CGColorSpaceRelease(cs); [b release];
     fprintf(stderr, "d3d: wrote %s\n", path);
 }
+static void dump_frame(device *d, uint64_t n) {
+    if (getenv("PE2_SHOT_FINAL")) { g_shot_final_due = 1; return; }
+    dump_tex(d, d->bb->parent->tex, n);
+}
 static uint64_t g_total_frames;
+uint64_t pe2_drawlog_until;   /* frames below this are logged draw by draw (PE2_DRAWLOG_TRIGGER) */
 uint64_t pe2_frame_no(void) { return g_total_frames; }
 static uint32_t present(device *d) {
     @autoreleasepool {
         enc_end(d); cmd_begin(d);
         g_total_frames++;
         if (g_total_frames % 600 == 2 && getenv("PE2_LAYER_TRACE") && pe2_layer_trace) pe2_layer_trace(d->layer);   /* where the game's layer is */
+        /* PE2_DRAWLOG_TRIGGER=<file>: when the file appears (touch it), log every draw of the next PE2_DRAWLOG_FRAMES
+           frames (60) and, with PE2_SHOT_DIR, keep every 3rd frame's picture: an artifact that comes and goes is caught
+           while it happens */
+        { static const char *trig = (const char *)-1; if (trig == (const char *)-1) trig = getenv("PE2_DRAWLOG_TRIGGER");
+          if (trig && !access(trig, F_OK)) { unlink(trig); pe2_drawlog_until = g_total_frames + (getenv("PE2_DRAWLOG_FRAMES") ? atoi(getenv("PE2_DRAWLOG_FRAMES")) : 60); fprintf(stderr, "d3d: drawlog frames %llu..%llu\n", g_total_frames, pe2_drawlog_until); }
+          if (g_total_frames < pe2_drawlog_until) { fprintf(stderr, "d3d: frame %llu\n", g_total_frames); if (getenv("PE2_SHOT_DIR") && g_total_frames % 3 == 0) dump_frame(d, g_total_frames); } }
         if (getenv("PE2_SHOT_DIR")) { int every = getenv("PE2_SHOT_EVERY") ? atoi(getenv("PE2_SHOT_EVERY")) : 300; if (every > 0 && g_total_frames % every == 0) dump_frame(d, g_total_frames); }
+        /* A frame smaller than the screen is upscaled to the screen's own pixels with MetalFX (d3d9_post.m), or
+           smoothed by the system where MetalFX is missing. PE2_SCALE=sharp doubles the pixels as they are instead (at
+           an exact multiple the game's fixed-size text stays crisp), smooth leaves it to the system. Checked about
+           once a second (the window may move to another display). */
+        if (g_total_frames % 60 == 1) {
+            CAMetalLayer *ly = d->layer; uint32_t fw = d->bb->parent->w, fh = d->bb->parent->h;
+            int mfx = d3d_post_metalfx_ok(d->post), aa = d->aa;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                static int force = -1; if (force < 0) { const char *e = getenv("PE2_SCALE"); force = !e ? 0 : !strcmp(e, "sharp") ? 1 : !strcmp(e, "smooth") ? 2 : !strcmp(e, "metalfx") ? 3 : 0; }
+                /* the screen's real pixels: the layer keeps contentsScale 1 (user32.m), so its bounds are points and the
+                   window's backing scale (2 on Retina) gives the pixels */
+                id dl = ly.delegate; double sc = [dl isKindOfClass:[NSView class]] && ((NSView *)dl).window ? ((NSView *)dl).window.backingScaleFactor : NSScreen.mainScreen.backingScaleFactor;
+                double px = ly.bounds.size.width * sc, py = ly.bounds.size.height * sc;
+                double r = fw && fh ? fmin(px / fw, py / fh) : 1;
+                int mode = force ? force : r <= 1.01 ? 0 : 3;   /* 0 none, 1 sharp, 2 smooth, 3 metalfx */
+                if (mode == 3 && !mfx) mode = 2;
+                if (mode == 3 && r <= 1.01) mode = 0;
+                CGSize want = mode == 3 ? CGSizeMake(round(fw * r), round(fh * r)) : CGSizeMake(fw, fh);
+                NSString *filt = mode == 1 ? kCAFilterNearest : kCAFilterLinear;
+                static int last_mode = -1, last_aa = -1;
+                if (!CGSizeEqualToSize(ly.drawableSize, want) || ![ly.magnificationFilter isEqualToString:filt]) {
+                    [CATransaction begin]; [CATransaction setDisableActions:YES]; ly.drawableSize = want; ly.magnificationFilter = filt; [CATransaction commit];
+                }
+                if ((mode != last_mode || aa != last_aa) && getenv("PE2_TRACE")) {
+                    static const char *nm[] = {"no", "sharp", "smooth", "metalfx"};
+                    fprintf(stderr, "d3d: %ux%u on %.0fx%.0f pixels (x%.2f): %s scaling, fxaa %s\n", fw, fh, px, py, r, nm[mode], aa ? "on" : "off");
+                }
+                last_mode = mode; last_aa = aa;
+            });
+        }
         if (pe2_present_surface && pe2_present_surface(d->layer, d->bb->parent->tex, d->cmd, 0)) goto shown;
         id<CAMetalDrawable> dr = [d->layer nextDrawable];
-        if (dr) {
+        if (dr && d3d_post_encode(d->post, d->cmd, d->bb->parent->tex, dr.texture, d->aa)) {
+            if (g_shot_final_due) { dump_tex(d, dr.texture, g_total_frames); g_shot_final_due = 0; }
+            [d->cmd presentDrawable:dr];
+        } else if (dr) {
             id<MTLBlitCommandEncoder> be = [d->cmd blitCommandEncoder];
             res *bt = d->bb->parent;
             uint32_t w = bt->w < dr.texture.width ? bt->w : (uint32_t)dr.texture.width, h = bt->h < dr.texture.height ? bt->h : (uint32_t)dr.texture.height;
@@ -437,12 +581,13 @@ static uint32_t present(device *d) {
             [be copyFromTexture:bt->tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
                       toTexture:dr.texture destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
             [be endEncoding];
+            if (g_shot_final_due) { dump_tex(d, dr.texture, g_total_frames); g_shot_final_due = 0; }
             if (g_total_frames % 600 == 3 && getenv("PE2_LAYER_TRACE")) [dr addPresentedHandler:^(id<MTLDrawable> x) { fprintf(stderr, "d3d: drawable presented at %.3f (0 = never shown)\n", x.presentedTime); }];
             [d->cmd presentDrawable:dr];
         }
         shown:;
         dispatch_semaphore_t sem = d->inflight;
-        dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+        { double t0 = CACurrentMediaTime(); dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER); d->t_sem += CACurrentMediaTime() - t0; }   /* time the GPU kept the program waiting */
         [d->cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) { if (cb.status == MTLCommandBufferStatusError) { static int said; if (said++ < 3) fprintf(stderr, "d3d: frame command buffer failed: %s\n", cb.error.localizedDescription.UTF8String); } dispatch_semaphore_signal(sem); }];   /* a failed buffer drops its frame */
         d->ring_use[d->ring_idx] = d->submit;
         cmd_commit(d, 0);
@@ -453,21 +598,29 @@ static uint32_t present(device *d) {
         g_frames++;
         double now = CACurrentMediaTime();
         if (!g_t0) g_t0 = now;
-        if (now - g_t0 >= 5.0) { fprintf(stderr, "d3d: %.1f fps, %llu draws/frame\n", g_frames / (now - g_t0), d->draws / (g_frames ? g_frames : 1)); g_frames = 0; d->draws = 0; g_t0 = now; }
+        static int stats = -1; if (stats < 0) stats = getenv("PE2_TRACE") || getenv("PE2_STATS");   /* the 5 s line: traced runs only */
+        if (now - g_t0 >= 5.0) { if (stats) { extern uint64_t pe2_low_used(void); fprintf(stderr, "d3d: %.1f fps, %llu draws/frame, %llu uploads (%llu MB), low memory %llu MB, passes/frame %llu, upload breaks %llu, ahead %llu, gpu waits %llu (%.0f ms), waiting for frames %.0f ms, new pipelines %llu (%.0f ms, %llu made ahead), uploads %.0f ms, draws %.0f ms\n", g_frames / (now - g_t0), d->draws / (g_frames ? g_frames : 1), g_up_n, g_up_bytes >> 20, pe2_low_used() >> 20, d->n_pass / (g_frames ? g_frames : 1), d->n_break, d->n_preup, d->n_wait, d->t_wait * 1000, d->t_sem * 1000, d->n_pipe, d->t_pipe * 1000, d->n_warm_hit, d->t_up * 1000, d->t_draw * 1000); d->n_pass = d->n_break = d->n_preup = d->n_wait = d->n_pipe = d->n_warm_hit = 0; d->t_wait = d->t_sem = d->t_pipe = d->t_up = d->t_draw = 0; } g_up_n = g_up_bytes = 0; g_frames = 0; d->draws = 0; g_t0 = now; }
         extern void pe2_pump_events(void); extern void pe2_autoclick_frame(uint64_t);
         pe2_autoclick_frame(g_total_frames);
         pe2_pump_events();
     }
     return D3D_OK;
 }
-COM(IDirect3DDevice9, Present, 5) { return present(g_dev); }
-COM(D3DSwap, Present, 6) { return present(g_dev); }
+static void free_pending(device *d);   /* resource lifetime, below */
+COM(IDirect3DDevice9, Present, 5) { if (dev_state(g_dev)) { pe2_pump_events(); return D3DERR_DEVICELOST; } free_pending(g_dev); return present(g_dev); }
+COM(D3DSwap, Present, 6) { if (dev_state(g_dev)) { pe2_pump_events(); return D3DERR_DEVICELOST; } free_pending(g_dev); return present(g_dev); }
 COM(IDirect3DDevice9, GetBackBuffer, 5) { DEV; d->bb->ref++; PUTOBJ(a[4], d->bb->obj); return D3D_OK; }
 COM(IDirect3DDevice9, Reset, 2) {
     @autoreleasepool { DEV; uint32_t ppv[14]; pp_in(ppv, P(a[1])); uint32_t *pp = ppv;
-    fprintf(stderr, "d3d: Reset %ux%u fmt %u windowed %u\n", pp[0], pp[1], pp[2], pp[8]);
+    if (dev_state(d) == D3DERR_DEVICELOST) return D3DERR_DEVICELOST;   /* still in the background: Windows refuses too */
+    g_lost = 0;
+    fprintf(stderr, "d3d: Reset %ux%u fmt %u windowed %u ms %u/%u\n", pp[0], pp[1], pp[2], pp[8], pp[4], pp[5]);
+#ifndef DAISY_W64
+    if (getenv("PE2_TRACE_BURST")) pe2_trace_burst = atoi(getenv("PE2_TRACE_BURST"));
+#endif
     cmd_commit(d, 1);
     memcpy(d->pp, pp, 56);
+    d->aa = aa_wanted(d);
     cmd_begin(d);
     for (int i = 1; i < 4; i++) d->rt[i] = 0;
     make_backbuffer(d);
@@ -481,8 +634,8 @@ static uint32_t out_obj(gp pp, res *r) { if (!r) return D3DERR_INVALIDCALL; PUTO
 COM(IDirect3DDevice9, CreateTexture, 9) { @autoreleasepool { DEV; TR("d3d: CreateTexture %ux%u lv %u usage %#x fmt %#x pool %u\n", a[1], a[2], a[3], a[4], a[5], a[6]); return out_obj(a[7], tex_create(d, K_TEX, a[1], a[2], 1, a[3], a[4], a[5], a[6])); } }
 COM(IDirect3DDevice9, CreateVolumeTexture, 10) { @autoreleasepool { DEV; return out_obj(a[8], tex_create(d, K_VOL, a[1], a[2], a[3], a[4], a[5], a[6], a[7])); } }
 COM(IDirect3DDevice9, CreateCubeTexture, 8) { @autoreleasepool { DEV; return out_obj(a[6], tex_create(d, K_CUBE, a[1], a[1], 1, a[2], a[3], a[4], a[5])); } }
-COM(IDirect3DDevice9, CreateRenderTarget, 9) { @autoreleasepool { DEV; return out_obj(a[7], surf_create(d, a[1], a[2], a[3], 1)); } }
-COM(IDirect3DDevice9, CreateDepthStencilSurface, 9) { @autoreleasepool { DEV; return out_obj(a[7], surf_create(d, a[1], a[2], a[3], 2)); } }
+COM(IDirect3DDevice9, CreateRenderTarget, 9) { @autoreleasepool { DEV; if (a[4] && getenv("PE2_TRACE")) { static int n; if (n++ < 3) fprintf(stderr, "d3d: CreateRenderTarget %ux%u ms %u (made single-sample)\n", a[1], a[2], a[4]); } return out_obj(a[7], surf_create(d, a[1], a[2], a[3], 1)); } }
+COM(IDirect3DDevice9, CreateDepthStencilSurface, 9) { @autoreleasepool { DEV; if (a[4] && getenv("PE2_TRACE")) { static int n; if (n++ < 3) fprintf(stderr, "d3d: CreateDepthStencilSurface %ux%u ms %u (made single-sample)\n", a[1], a[2], a[4]); } return out_obj(a[7], surf_create(d, a[1], a[2], a[3], 2)); } }
 COM(IDirect3DDevice9, CreateOffscreenPlainSurface, 7) { @autoreleasepool { DEV; return out_obj(a[5], surf_create(d, a[1], a[2], a[3], 0)); } }
 static res *buf_create(device *d, int kind, uint32_t len, uint32_t usage, uint32_t fmt_or_fvf, uint32_t pool) {
     res *b = res_new(kind);
@@ -493,10 +646,53 @@ static res *buf_create(device *d, int kind, uint32_t len, uint32_t usage, uint32
 COM(IDirect3DDevice9, CreateVertexBuffer, 7) { @autoreleasepool { DEV; return out_obj(a[5], buf_create(d, K_VB, a[1], a[2], a[3], a[4])); } }
 COM(IDirect3DDevice9, CreateIndexBuffer, 7) { @autoreleasepool { DEV; return out_obj(a[5], buf_create(d, K_IB, a[1], a[2], a[3], a[4])); } }
 
+/* Resource lifetime. Release freed nothing, so every texture and buffer a game ever made stayed: their CPU copies and
+   buffer memory below 4 GB (where the program's own heap is too) and their GPU textures. A game that makes and drops
+   them all the time (C&C 3: thousands a session) ran the low memory out and crashed on the null an allocation
+   returned. A texture (with all its surfaces) or a vertex or index buffer whose last reference is released now waits on
+   a list until nothing has it bound (binding takes no reference here), then gives back its CPU copies, its GPU texture
+   and its buffer memory. Work already queued keeps what it uses: command buffers retain their textures, and buffer
+   memory is reused only after the GPU is done with it (bk_new, last_use). The object itself stays, so a stale handle a
+   state block still holds finds an empty resource rather than freed memory. */
+static res **g_pend; static uint32_t g_npend, g_cpend;
+static res *top_res(res *r) { return r && (r->kind == K_SURF || r->kind == K_VOLUME) && r->parent ? r->parent : r; }
+static int unreferenced(res *t) {
+    if (t->ref) return 0;
+    if (t->sub_obj) { uint32_t n = t->levels * (t->faces ? t->faces : 1); for (uint32_t i = 0; i < n; i++) if (t->sub_obj[i] && R(t->sub_obj[i])->ref) return 0; }
+    return 1;
+}
+static int in_use(device *d, res *t) {
+    if (!d) return 1;
+    if (top_res(d->bb) == t || top_res(d->ds_auto) == t || top_res(d->ds) == t) return 1;
+    for (int i = 0; i < 4; i++) if (top_res(d->rt[i]) == t) return 1;
+    for (int i = 0; i < 20; i++) if (d->s.tex[i] && top_res(R(d->s.tex[i])) == t) return 1;
+    for (int i = 0; i < 16; i++) if (d->s.stream[i] && R(d->s.stream[i]) == t) return 1;
+    return d->s.indices && R(d->s.indices) == t;
+}
+static void res_released(res *r) {
+    res *t = top_res(r);
+    if (t->dead || !unreferenced(t)) return;
+    if (t->kind != K_TEX && t->kind != K_CUBE && t->kind != K_VOL && t->kind != K_VB && t->kind != K_IB) return;
+    if (g_npend == g_cpend) { g_cpend = g_cpend ? 2 * g_cpend : 256; g_pend = realloc(g_pend, g_cpend * sizeof *g_pend); }
+    t->dead = 1; g_pend[g_npend++] = t;
+}
+static void free_pending(device *d) {   /* at each Present */
+    uint32_t k = 0;
+    for (uint32_t i = 0; i < g_npend; i++) {
+        res *t = g_pend[i];
+        if (!unreferenced(t)) { t->dead = 0; continue; }          /* referenced again */
+        if (in_use(d, t)) { g_pend[k++] = t; continue; }
+        if (t->kind == K_VB || t->kind == K_IB) { if (t->bk) { bk_retire(d, t->bk); t->bk = 0; } continue; }
+        if (t->shadow) { uint32_t n = t->levels * (t->faces ? t->faces : 1); for (uint32_t j = 0; j < n; j++) if (t->shadow[j]) { SH_FREE(t->shadow[j]); t->shadow[j] = 0; } }
+        if (t->view) { [t->view release]; t->view = nil; }
+        if (t->tex) { [t->tex release]; t->tex = nil; }
+    }
+    g_npend = k;
+}
 #define RESCOMMON(I) \
     COM(I, QueryInterface, 3) { PUTOBJ(a[2], a[0]); R(a[0])->ref++; return 0; } \
     COM(I, AddRef, 1) { return ++R(a[0])->ref; } \
-    COM(I, Release, 1) { res *r = R(a[0]); if (r->ref) r->ref--; return r->ref; } \
+    COM(I, Release, 1) { res *r = R(a[0]); if (r->ref && !--r->ref) res_released(r); return r->ref; } \
     COM(I, GetDevice, 2) { PUTOBJ(a[1], g_dev->obj); return D3D_OK; } \
     COM(I, SetPrivateData, 5) { return D3D_OK; } \
     COM(I, GetPrivateData, 4) { return 0x88760866u; } \
@@ -515,7 +711,7 @@ COM(D3DIB, GetType, 1) { return 7; }
     COM(I, SetLOD, 2) { return 0; } COM(I, GetLOD, 1) { return 0; } \
     COM(I, GetLevelCount, 1) { return R(a[0])->levels; } \
     COM(I, SetAutoGenFilterType, 2) { return D3D_OK; } COM(I, GetAutoGenFilterType, 1) { return 2; } \
-    COM(I, GenerateMipSubLevels, 1) { @autoreleasepool { res *t = R(a[0]); device *d = g_dev; enc_end(d); cmd_begin(d); if (t->levels > 1) { id<MTLBlitCommandEncoder> be = [d->cmd blitCommandEncoder]; [be generateMipmapsForTexture:t->tex]; [be endEncoding]; } return 0; } }
+    COM(I, GenerateMipSubLevels, 1) { @autoreleasepool { res *t = R(a[0]); device *d = g_dev; enc_end(d); cmd_begin(d); gpu_use(d, t); if (t->levels > 1) { id<MTLBlitCommandEncoder> be = [d->cmd blitCommandEncoder]; [be generateMipmapsForTexture:t->tex]; [be endEncoding]; } return 0; } }
 BASETEX(D3DTexture) BASETEX(D3DCube) BASETEX(D3DVolTex)
 
 static void level_desc(res *t, uint32_t l, uint32_t *o) {
@@ -530,18 +726,17 @@ COM(D3DCube, GetCubeMapSurface, 4) { res *t = R(a[0]); res *s = surface_for(t, a
 COM(D3DVolTex, GetVolumeLevel, 3) { res *t = R(a[0]); res *s = surface_for(t, a[1], 0); s->ref++; PUTOBJ(a[2], s->obj); return D3D_OK; }
 static uint32_t lock_rect(res *t, uint32_t l, uint32_t face, gp lr, gp rect) {
     uint32_t pitch; device *d = g_dev;
-    @autoreleasepool {
-        uint8_t *p = lock_sub(d, t, l, face, &pitch, 0);
-        if (rect) { int32_t *rc = P(rect); p += t->fi->block == 4 ? (rc[1] / 4) * pitch + (rc[0] / 4) * t->fi->bpp : rc[1] * pitch + rc[0] * t->fi->bpp; }
-        uint32_t *o = P(lr); o[0] = pitch; PUTPTR(lr + sizeof(gp), p);   /* D3DLOCKED_RECT: pBits follows at pointer alignment */
-        return D3D_OK;
-    }
+    uint8_t *p = lock_sub(d, t, l, face, &pitch, 0);
+    t->lk_part = 0;
+    if (rect) { int32_t *rc = P(rect); memcpy(t->lk_rect, rc, 16); t->lk_part = 1; t->lk_sub = face * t->levels + l; p += t->fi->block == 4 ? (rc[1] / 4) * pitch + (rc[0] / 4) * t->fi->bpp : rc[1] * pitch + rc[0] * t->fi->bpp; }
+    uint32_t *o = P(lr); o[0] = pitch; PUTPTR(lr + sizeof(gp), p);   /* D3DLOCKED_RECT: pBits follows at pointer alignment */
+    return D3D_OK;
 }
 COM(D3DTexture, LockRect, 5) { res *t = R(a[0]); if (a[1] >= t->levels) return D3DERR_INVALIDCALL; t->locked_off = a[4]; return lock_rect(t, a[1], 0, a[2], a[3]); }
-COM(D3DTexture, UnlockRect, 2) { @autoreleasepool { res *t = R(a[0]); if (!(t->locked_off & 0x10)) upload_sub(g_dev, t, a[1], 0); return D3D_OK; } }
+COM(D3DTexture, UnlockRect, 2) { @autoreleasepool { res *t = R(a[0]); if (!(t->locked_off & 0x10)) unlock_upload(g_dev, t, a[1], 0); else t->lk_part = 0; return D3D_OK; } }
 COM(D3DTexture, AddDirtyRect, 2) { return D3D_OK; }
 COM(D3DCube, LockRect, 6) { res *t = R(a[0]); t->locked_off = a[5]; return lock_rect(t, a[2], a[1], a[3], a[4]); }
-COM(D3DCube, UnlockRect, 3) { @autoreleasepool { res *t = R(a[0]); if (!(t->locked_off & 0x10)) upload_sub(g_dev, t, a[2], a[1]); return D3D_OK; } }
+COM(D3DCube, UnlockRect, 3) { @autoreleasepool { res *t = R(a[0]); if (!(t->locked_off & 0x10)) unlock_upload(g_dev, t, a[2], a[1]); else t->lk_part = 0; return D3D_OK; } }
 COM(D3DCube, AddDirtyRect, 3) { return D3D_OK; }
 COM(D3DVolTex, LockBox, 5) { @autoreleasepool { res *t = R(a[0]); uint32_t pitch, slice; uint8_t *p = lock_sub(g_dev, t, a[1], 0, &pitch, &slice); uint32_t *o = P(a[2]); o[0] = pitch; o[1] = slice; PUTPTR(A32(o + 2), p); return D3D_OK; } }
 COM(D3DVolTex, UnlockBox, 2) { @autoreleasepool { upload_sub(g_dev, R(a[0]), a[1], 0); return D3D_OK; } }
@@ -565,12 +760,13 @@ COM(D3DSurface, GetContainer, 3) {
 }
 COM(D3DSurface, GetDesc, 2) { res *s = R(a[0]); uint32_t *o = P(a[1]); o[0] = s->fmt; o[1] = 1; o[2] = s->usage; o[3] = s->pool; o[4] = 0; o[5] = 0; o[6] = s->w; o[7] = s->h; return 0; }
 COM(D3DSurface, LockRect, 4) { res *s = R(a[0]); s->locked_off = a[3]; return lock_rect(s->parent, s->level, s->face, a[1], a[2]); }
-COM(D3DSurface, UnlockRect, 1) { @autoreleasepool { res *s = R(a[0]); if (!(s->locked_off & 0x10)) upload_sub(g_dev, s->parent, s->level, s->face); return 0; } }
+COM(D3DSurface, UnlockRect, 1) { @autoreleasepool { res *s = R(a[0]); if (!(s->locked_off & 0x10)) unlock_upload(g_dev, s->parent, s->level, s->face); else s->parent->lk_part = 0; return 0; } }
 COM(D3DSurface, GetDC, 2) { *(uint32_t *)P(a[1]) = 0x00060001; return 0; }
 COM(D3DSurface, ReleaseDC, 2) { return 0; }
 
 static uint32_t buf_lock(res *b, uint32_t off, gp pp, uint32_t flags) {
     device *d = g_dev;
+    if (!b->bk && !(b->bk = bk_new(d, b->size))) return 0x8876017Cu;   /* freed after a release (free_pending): memory again; D3DERR_OUTOFVIDEOMEMORY */
     if (flags & 0x2000) {
         if (b->bk->last_use > atomic_load(&d->done)) { backing *nb = bk_new(d, b->size); if (nb) { bk_retire(d, b->bk); b->bk = nb; } }
     } else if (!(flags & 0x1000) && !(flags & 0x10)) {
@@ -587,11 +783,64 @@ COM(D3DIB, Unlock, 1) { return D3D_OK; }
 COM(D3DIB, GetDesc, 2) { res *b = R(a[0]); uint32_t *o = P(a[1]); o[0] = b->fmt; o[1] = 7; o[2] = b->usage; o[3] = b->pool; o[4] = b->size; return 0; }
 
 /* ---------------- copies ---------------- */
-static void blit_copy(device *d, res *src, const int32_t *sr, res *dst, const int32_t *dr) {
+/* StretchRect between rectangles of different sizes scales, as on Windows: the source rectangle is drawn into the
+   destination one, point or linear filtered (D3DTEXF_POINT 1, D3DTEXF_LINEAR 2). It used to copy the top-left part
+   unscaled: a game that shrinks its frame into a texture for distortion effects (heat haze, smoke, C&C 3's Tiberium
+   glow) sampled a magnified corner of the screen, smeared across the whole view. */
+static const char *BLIT_SRC =
+    "#include <metal_stdlib>\nusing namespace metal;\n"
+    "struct VO { float4 pos [[position]]; float2 uv; };\n"
+    "vertex VO blit_vs(uint v [[vertex_id]], constant float4 *r [[buffer(0)]]) {\n"
+    "    float2 t = float2((v & 1) ? 1.0 : 0.0, (v & 2) ? 1.0 : 0.0); VO o;\n"
+    "    o.pos = float4(mix(r[0].x, r[0].z, t.x), mix(r[0].y, r[0].w, t.y), 0.0, 1.0);\n"
+    "    o.uv = float2(mix(r[1].x, r[1].z, t.x), mix(r[1].y, r[1].w, t.y)); return o; }\n"
+    "fragment float4 blit_fs(VO i [[stage_in]], texture2d<float> s [[texture(0)]], sampler sm [[sampler(0)]]) { return s.sample(sm, i.uv); }\n";
+static int blit_scaled(device *d, res *src, uint32_t sx, uint32_t sy, uint32_t sw, uint32_t sh, res *dst, const int32_t *dr, int linear) {
+    res *st = src->parent, *dt = dst->parent; gpu_use(d, st); gpu_use(d, dt);
+    if (!st->tex || !dt->tex || st->fi->depth || dt->fi->depth || !(dt->tex.usage & MTLTextureUsageRenderTarget) || st->tex.textureType != MTLTextureType2D && st->tex.textureType != MTLTextureTypeCube) return 0;
+    static NSMutableDictionary *pipes; static id<MTLSamplerState> smp[2]; static id<MTLLibrary> lib;
+    if (!lib) { NSError *e = nil; lib = [d->dev newLibraryWithSource:@(BLIT_SRC) options:nil error:&e]; if (!lib) { fprintf(stderr, "d3d: StretchRect shader: %s\n", e.localizedDescription.UTF8String); return 0; } }
+    if (!pipes) pipes = [NSMutableDictionary new];
+    NSNumber *key = @(dt->tex.pixelFormat); id<MTLRenderPipelineState> ps = pipes[key];
+    if (!ps) {
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        id<MTLFunction> vf = [lib newFunctionWithName:@"blit_vs"], ff = [lib newFunctionWithName:@"blit_fs"];
+        pd.vertexFunction = vf; pd.fragmentFunction = ff; pd.colorAttachments[0].pixelFormat = dt->tex.pixelFormat;
+        NSError *e = nil; ps = [d->dev newRenderPipelineStateWithDescriptor:pd error:&e];
+        [vf release]; [ff release]; [pd release];
+        if (!ps) { fprintf(stderr, "d3d: StretchRect pipeline: %s\n", e.localizedDescription.UTF8String); return 0; }
+        pipes[key] = ps; [ps release];
+    }
+    if (!smp[linear]) { MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new]; sd.minFilter = sd.magFilter = linear ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+        sd.sAddressMode = sd.tAddressMode = MTLSamplerAddressModeClampToEdge; smp[linear] = [d->dev newSamplerStateWithDescriptor:sd]; [sd release]; }
+    /* the source level as a 2D view (a cube face, a mip level), the destination level and face as the attachment */
+    id<MTLTexture> sv = [st->tex newTextureViewWithPixelFormat:st->tex.pixelFormat textureType:MTLTextureType2D levels:NSMakeRange(src->level, 1) slices:NSMakeRange(src->face, 1)];
+    if (!sv) return 0;
+    uint32_t SW = src->w, SH = src->h, DW = dst->w, DH = dst->h;
+    float r[8] = { (float)dr[0] / DW * 2 - 1, 1 - (float)dr[1] / DH * 2, (float)dr[2] / DW * 2 - 1, 1 - (float)dr[3] / DH * 2,
+                   (float)sx / SW, (float)sy / SH, (float)(sx + sw) / SW, (float)(sy + sh) / SH };
+    enc_end(d); cmd_begin(d);
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = dt->tex; rp.colorAttachments[0].level = dst->level; rp.colorAttachments[0].slice = dst->face;
+    rp.colorAttachments[0].loadAction = MTLLoadActionLoad; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> e = [d->cmd renderCommandEncoderWithDescriptor:rp];
+    [e setRenderPipelineState:ps]; [e setVertexBytes:r length:sizeof r atIndex:0];
+    [e setFragmentTexture:sv atIndex:0]; [e setFragmentSamplerState:smp[linear] atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+    [e endEncoding]; [sv release];
+    dt->gpu_dirty = 1; return 1;
+}
+static void blit_copy_f(device *d, res *src, const int32_t *sr, res *dst, const int32_t *dr, uint32_t filter);
+static void blit_copy(device *d, res *src, const int32_t *sr, res *dst, const int32_t *dr) { blit_copy_f(d, src, sr, dst, dr, 2); }
+static void blit_copy_f(device *d, res *src, const int32_t *sr, res *dst, const int32_t *dr, uint32_t filter) {
     res *st = src->parent, *dt = dst->parent;
     uint32_t sx = sr ? sr[0] : 0, sy = sr ? sr[1] : 0, w = sr ? sr[2] - sr[0] : src->w, h = sr ? sr[3] - sr[1] : src->h;
     uint32_t dx = dr ? dr[0] : 0, dy = dr ? dr[1] : 0;
+    int32_t full[4] = {0, 0, (int32_t)dst->w, (int32_t)dst->h};
+    if (!dr && sr && (w != dst->w || h != dst->h)) dr = full;                     /* no destination rectangle: all of it */
+    if (!dr && !sr && (src->w != dst->w || src->h != dst->h)) dr = full;
     if (dr && ((uint32_t)(dr[2] - dr[0]) != w || (uint32_t)(dr[3] - dr[1]) != h)) {
+        if (blit_scaled(d, src, sx, sy, w, h, dst, dr, filter != 1)) return;
         static int warned; if (!warned++) fprintf(stderr, "d3d: scaled StretchRect copies unscaled (first %ux%u -> %dx%d)\n", w, h, dr[2] - dr[0], dr[3] - dr[1]);
         if ((uint32_t)(dr[2] - dr[0]) < w) w = dr[2] - dr[0];
         if ((uint32_t)(dr[3] - dr[1]) < h) h = dr[3] - dr[1];
@@ -600,19 +849,32 @@ static void blit_copy(device *d, res *src, const int32_t *sr, res *dst, const in
     if (st->fi->mtl != dt->fi->mtl) { static int warned2; if (!warned2++) fprintf(stderr, "d3d: copy between formats %#x -> %#x skipped\n", st->fmt, dt->fmt); return; }
     if (sx + w > src->w) w = src->w - sx; if (sy + h > src->h) h = src->h - sy;
     if (dx + w > dst->w) w = dst->w - dx; if (dy + h > dst->h) h = dst->h - dy;
-    enc_end(d); cmd_begin(d);
+    enc_end(d); cmd_begin(d); gpu_use(d, st); gpu_use(d, dt);
     id<MTLBlitCommandEncoder> be = [d->cmd blitCommandEncoder];
     [be copyFromTexture:st->tex sourceSlice:src->face sourceLevel:src->level sourceOrigin:MTLOriginMake(sx, sy, 0) sourceSize:MTLSizeMake(w, h, 1)
               toTexture:dt->tex destinationSlice:dst->face destinationLevel:dst->level destinationOrigin:MTLOriginMake(dx, dy, 0)];
     [be endEncoding];
     dt->gpu_dirty = 1;
 }
-COM(IDirect3DDevice9, StretchRect, 6) { @autoreleasepool { DEV; blit_copy(d, R(a[1]), a[2] ? P(a[2]) : 0, R(a[3]), a[4] ? P(a[4]) : 0); return 0; } }
+COM(IDirect3DDevice9, StretchRect, 6) { @autoreleasepool { DEV; blit_copy_f(d, R(a[1]), a[2] ? P(a[2]) : 0, R(a[3]), a[4] ? P(a[4]) : 0, a[5]); return 0; } }
+/* (this, src surface, src RECT or 0 = all, dst surface, dst POINT or 0 = 0,0): the rectangle, clipped to both surfaces,
+   in whole blocks for compressed formats */
 COM(IDirect3DDevice9, UpdateSurface, 5) {
     @autoreleasepool { DEV; res *s = R(a[1]), *t = R(a[3]);
+    if (!s || !t || !s->fi || !t->fi || !s->parent || !t->parent) return D3DERR_INVALIDCALL;
+    int32_t r[4] = {0, 0, (int32_t)s->w, (int32_t)s->h}; if (a[2]) memcpy(r, P(a[2]), 16);
+    int32_t dx = 0, dy = 0; if (a[4]) { int32_t *pt = P(a[4]); dx = pt[0]; dy = pt[1]; }
+    if (r[0] < 0) r[0] = 0; if (r[1] < 0) r[1] = 0; if (r[2] > (int32_t)s->w) r[2] = s->w; if (r[3] > (int32_t)s->h) r[3] = s->h;
+    if (dx < 0 || dy < 0) return D3DERR_INVALIDCALL;
+    int32_t w = r[2] - r[0], h = r[3] - r[1];
+    if (w > (int32_t)t->w - dx) w = (int32_t)t->w - dx; if (h > (int32_t)t->h - dy) h = (int32_t)t->h - dy;
+    if (w <= 0 || h <= 0) return D3D_OK;
     uint32_t sp, dp; uint8_t *sm = lock_sub(d, s->parent, s->level, s->face, &sp, 0), *dm = lock_sub(d, t->parent, t->level, t->face, &dp, 0);
-    uint32_t rows = s->fi->block == 4 ? (s->h + 3) / 4 : s->h;
-    for (uint32_t y = 0; y < rows; y++) memcpy(dm + y * dp, sm + y * sp, sp < dp ? sp : dp);
+    if (!sm || !dm) return D3DERR_INVALIDCALL;
+    uint32_t blk = s->fi->block ? s->fi->block : 1, unit = s->fi->bpp;
+    uint32_t rows = (uint32_t)(h + blk - 1) / blk, bytes = (uint32_t)(w + blk - 1) / blk * unit;
+    for (uint32_t y = 0; y < rows; y++)
+        memcpy(dm + (dy / blk + y) * dp + (dx / blk) * unit, sm + (r[1] / blk + y) * sp + (r[0] / blk) * unit, bytes);
     upload_sub(d, t->parent, t->level, t->face); return 0; }
 }
 COM(IDirect3DDevice9, UpdateTexture, 3) {
@@ -625,8 +887,10 @@ COM(IDirect3DDevice9, UpdateTexture, 3) {
 }
 COM(IDirect3DDevice9, GetRenderTargetData, 3) {
     @autoreleasepool { DEV; res *s = R(a[1]), *t = R(a[2]);
+    if (!s || !t || !s->parent || !t->parent) return D3DERR_INVALIDCALL;
     uint32_t sp, dp; s->parent->gpu_dirty = 1; uint8_t *sm = lock_sub(d, s->parent, s->level, s->face, &sp, 0), *dm = lock_sub(d, t->parent, t->level, t->face, &dp, 0);
-    for (uint32_t y = 0; y < s->h; y++) memcpy(dm + y * dp, sm + y * sp, sp < dp ? sp : dp);
+    if (!sm || !dm) return D3DERR_INVALIDCALL;
+    for (uint32_t y = 0; y < s->h && y < t->h; y++) memcpy(dm + y * dp, sm + y * sp, sp < dp ? sp : dp);
     return 0; }
 }
 COM(IDirect3DDevice9, GetFrontBufferData, 3) { return D3D_OK; }
@@ -636,7 +900,7 @@ COM(IDirect3DDevice9, ColorFill, 4) {
     rp.colorAttachments[0].texture = s->parent->tex; rp.colorAttachments[0].level = s->level; rp.colorAttachments[0].slice = s->face;
     rp.colorAttachments[0].loadAction = MTLLoadActionClear; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
     rp.colorAttachments[0].clearColor = MTLClearColorMake(((c >> 16) & 255) / 255.0, ((c >> 8) & 255) / 255.0, (c & 255) / 255.0, (c >> 24) / 255.0);
-    enc_end(d); cmd_begin(d);
+    enc_end(d); cmd_begin(d); gpu_use(d, s->parent);
     id<MTLRenderCommandEncoder> e = [d->cmd renderCommandEncoderWithDescriptor:rp]; [e endEncoding];
     s->parent->gpu_dirty = 1; return 0; }
 }
@@ -657,19 +921,19 @@ COM(IDirect3DDevice9, SetDepthStencilSurface, 2) { DEV; res *s = R(a[1]); if (d-
 COM(IDirect3DDevice9, GetDepthStencilSurface, 2) { DEV; if (!d->ds) { *(uint32_t *)P(a[1]) = 0; return 0x8876086Cu; } d->ds->ref++; PUTOBJ(a[1], d->ds->obj); return 0; }
 void begin_pass(device *d) {
     if (d->enc) return;
-    cmd_begin(d);
+    enc_end(d); cmd_begin(d);
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
     for (int i = 0; i < 4; i++) {
         res *s = d->rt[i]; if (!s) continue;
         rp.colorAttachments[i].texture = s->parent->tex; rp.colorAttachments[i].level = s->level; rp.colorAttachments[i].slice = s->face;
-        rp.colorAttachments[i].storeAction = MTLStoreActionStore;
+        rp.colorAttachments[i].storeAction = MTLStoreActionStore; gpu_use(d, s->parent);
         if (d->clear_flags & 1) { rp.colorAttachments[i].loadAction = MTLLoadActionClear; rp.colorAttachments[i].clearColor = MTLClearColorMake(d->clear_color[0], d->clear_color[1], d->clear_color[2], d->clear_color[3]); }
         else rp.colorAttachments[i].loadAction = MTLLoadActionLoad;
         s->parent->gpu_dirty = 1;
     }
     res *ds = d->ds;
     if (ds && ds->w >= d->rt[0]->w && ds->h >= d->rt[0]->h) {
-        rp.depthAttachment.texture = ds->parent->tex; rp.depthAttachment.storeAction = MTLStoreActionStore;
+        rp.depthAttachment.texture = ds->parent->tex; rp.depthAttachment.storeAction = MTLStoreActionStore; gpu_use(d, ds->parent);
         if (d->clear_flags & 2) { rp.depthAttachment.loadAction = MTLLoadActionClear; rp.depthAttachment.clearDepth = d->clear_z; }
         else rp.depthAttachment.loadAction = MTLLoadActionLoad;
         if (ds->fi->stencil) {
@@ -679,7 +943,8 @@ void begin_pass(device *d) {
         }
     }
     d->clear_flags = 0;
-    d->enc = [[d->cmd renderCommandEncoderWithDescriptor:rp] retain];
+    d->enc = [[d->cmd renderCommandEncoderWithDescriptor:rp] retain]; d->n_pass++;
+    memset(&d->ec, 0, sizeof d->ec); [d->enc setFrontFacingWinding:MTLWindingClockwise];
 }
 COM(IDirect3DDevice9, Clear, 7) {
     @autoreleasepool { DEV;
@@ -746,19 +1011,20 @@ COM(IDirect3DDevice9, GetVertexShader, 2) { DEV; PUTOBJ(a[1], d->s.vs); if (d->s
 COM(IDirect3DDevice9, SetPixelShader, 2) { DEV; ST(d)->ps = a[1]; if (MK(d)) MK(d)->ps = 1; return 0; }
 COM(IDirect3DDevice9, GetPixelShader, 2) { DEV; PUTOBJ(a[1], d->s.ps); if (d->s.ps) R(d->s.ps)->ref++; return 0; }
 #define CONSTS(NAME, field, lim, width) \
-    COM(IDirect3DDevice9, Set##NAME, 4) { DEV; if (a[1] + a[3] > lim) return D3DERR_INVALIDCALL; memcpy(ST(d)->field[a[1]], P(a[2]), a[3] * width); if (MK(d)) memset(MK(d)->field + a[1], 1, a[3]); return 0; } \
+    COM(IDirect3DDevice9, Set##NAME, 4) { DEV; if (a[1] + a[3] > lim) return D3DERR_INVALIDCALL; memcpy(ST(d)->field[a[1]], P(a[2]), a[3] * width); d->cgen++; if (MK(d)) memset(MK(d)->field + a[1], 1, a[3]); return 0; } \
     COM(IDirect3DDevice9, Get##NAME, 4) { DEV; if (a[1] + a[3] > lim) return D3DERR_INVALIDCALL; memcpy(P(a[2]), d->s.field[a[1]], a[3] * width); return 0; }
 CONSTS(VertexShaderConstantF, vsf, 256, 16)
 CONSTS(PixelShaderConstantF, psf, 224, 16)
 CONSTS(VertexShaderConstantI, vsi, 16, 16)
 CONSTS(PixelShaderConstantI, psi, 16, 16)
-COM(IDirect3DDevice9, SetVertexShaderConstantB, 4) { DEV; if (a[1] + a[3] > 16) return D3DERR_INVALIDCALL; memcpy(&ST(d)->vsb[a[1]], P(a[2]), a[3] * 4); if (MK(d)) memset(MK(d)->vsb + a[1], 1, a[3]); return 0; }
+COM(IDirect3DDevice9, SetVertexShaderConstantB, 4) { DEV; if (a[1] + a[3] > 16) return D3DERR_INVALIDCALL; memcpy(&ST(d)->vsb[a[1]], P(a[2]), a[3] * 4); d->cgen++; if (MK(d)) memset(MK(d)->vsb + a[1], 1, a[3]); return 0; }
 COM(IDirect3DDevice9, GetVertexShaderConstantB, 4) { DEV; memcpy(P(a[2]), &d->s.vsb[a[1] & 15], a[3] * 4); return 0; }
-COM(IDirect3DDevice9, SetPixelShaderConstantB, 4) { DEV; if (a[1] + a[3] > 16) return D3DERR_INVALIDCALL; memcpy(&ST(d)->psb[a[1]], P(a[2]), a[3] * 4); if (MK(d)) memset(MK(d)->psb + a[1], 1, a[3]); return 0; }
+COM(IDirect3DDevice9, SetPixelShaderConstantB, 4) { DEV; if (a[1] + a[3] > 16) return D3DERR_INVALIDCALL; memcpy(&ST(d)->psb[a[1]], P(a[2]), a[3] * 4); d->cgen++; if (MK(d)) memset(MK(d)->psb + a[1], 1, a[3]); return 0; }
 COM(IDirect3DDevice9, GetPixelShaderConstantB, 4) { DEV; memcpy(P(a[2]), &d->s.psb[a[1] & 15], a[3] * 4); return 0; }
 
 /* ---------------- state blocks ---------------- */
 static void sb_apply(device *d, sblock *b, int capture) {
+    d->cgen++;
     dstate *src = capture ? &d->s : &b->s, *dst = capture ? &b->s : &d->s; smask *m = &b->m;
     for (int i = 0; i < 256; i++) if (m->rs[i]) dst->rs[i] = src->rs[i];
     for (int i = 0; i < 8; i++) for (int k = 0; k < 33; k++) if (m->tss[i][k]) dst->tss[i][k] = src->tss[i][k];
@@ -856,3 +1122,44 @@ COM(D3DQuery, GetData, 4) {
     if (a[1] && a[2] >= 4) *(uint32_t *)P(a[1]) = r->qtype == 8 ? 1 : 100000;
     return D3D_OK; }
 }
+
+/* ---------------- D3DX accelerations (see accel_for in loader.c) ---------------- */
+#ifndef DAISY_W64   /* the 32-bit loader replaces a rewritten D3DX export with this; the 64-bit layer has no such hook */
+/* D3DXLoadSurfaceFromMemory for 32-bit ARGB/XRGB into one of this device's surfaces, without a palette, colour key or
+   sRGB conversion: a copy at the same size, a point-filtered scale, or a fill from a single pixel (any filter gives that
+   colour). Everything else goes to the game's D3DX. C&C 3 fills its textures from a one-pixel source after each Reset;
+   D3DX's per-pixel x87 conversion of thousands of them froze the game for ten seconds on every return to it. */
+NATIVE(d3dx9, D3DXLoadSurfaceFromMemory, 10) {
+    @autoreleasepool {
+    res *s = a[0] ? R(a[0]) : 0; uint32_t fmt = a[4], filt = a[8];
+    int ok = s && s->kind == K_SURF && s->parent && s->parent->kind != K_VOL && !a[1] && !a[6] && !a[9] && a[3] &&
+             (fmt == 21 || fmt == 22) && (s->fmt == 21 || s->fmt == 22) && (filt == 0xffffffff || !(filt & 0x7f0000));   /* no sRGB/mirror flags */
+    if (ok) {
+        int32_t dr[4] = {0, 0, (int32_t)s->w, (int32_t)s->h}, sr[4];
+        if (a[2]) memcpy(dr, P(a[2]), 16);
+        if (a[7]) memcpy(sr, P(a[7]), 16); else ok = 0;               /* D3DX requires the source rectangle */
+        int dw = dr[2] - dr[0], dh = dr[3] - dr[1], sw = ok ? sr[2] - sr[0] : 0, sh = ok ? sr[3] - sr[1] : 0;
+        uint32_t f = filt == 0xffffffff ? 5 : filt & 0xff;          /* D3DX_DEFAULT: triangle */
+        if (ok && (dr[0] < 0 || dr[1] < 0 || dw <= 0 || dh <= 0 || dr[2] > (int32_t)s->w || dr[3] > (int32_t)s->h || sw <= 0 || sh <= 0)) ok = 0;
+        if (ok && !((sw == 1 && sh == 1) || (sw == dw && sh == dh) || f == 2)) ok = 0;
+        if (ok) {
+            res *t = s->parent; device *d = g_dev; uint32_t pitch;
+            uint8_t *base = lock_sub(d, t, s->level, s->face, &pitch, 0);
+            const uint8_t *src = P(a[3]); uint32_t spitch = a[5];
+            uint32_t amask = fmt == 22 && s->fmt == 21 ? 0xff000000u : 0;   /* X8 into A8: opaque */
+            for (int y = 0; y < dh; y++) {
+                uint32_t *o = (uint32_t *)(base + (dr[1] + y) * pitch) + dr[0];
+                const uint32_t *row = (const uint32_t *)(src + (sr[1] + (sh == 1 ? 0 : (int)((int64_t)y * sh / dh))) * spitch) + sr[0];
+                if (sw == 1) { uint32_t v = row[0] | amask; for (int x = 0; x < dw; x++) o[x] = v; }
+                else if (sw == dw && !amask) memcpy(o, row, 4 * dw);
+                else for (int x = 0; x < dw; x++) o[x] = row[sw == dw ? x : (int)((int64_t)x * sw / dw)] | amask;
+            }
+            upload_sub_rect(d, t, s->level, s->face, dr);
+            return D3D_OK;
+        }
+    }
+    }
+    uint32_t orig = pe2_accel_orig("D3DXLoadSurfaceFromMemory");
+    return orig ? pe2_callback(orig, a, 10) : D3DERR_INVALIDCALL;
+}
+#endif
