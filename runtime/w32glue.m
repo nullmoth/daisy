@@ -730,8 +730,13 @@ NATIVE(user32, CallWindowProcA, 5) { return callwp(a, 1); }
    DWL_MSGRESULT / DWL_DLGPROC / DWL_USER (0, 4, 8) are 0, 8, 16 in the 64-bit layout */
 static int is_dialog(uint32_t h) { char c[32]; cls_of(h, c, 32); return !strcmp(c, "#32770"); }
 static int dlgidx(uint32_t h, int i) { return i >= 0 && i <= 8 && !(i & 3) && is_dialog(h) ? i * 2 : i; }
-static uint64_t gwl(uint32_t *a, const char *nm) { WINAPI64 int64_t (*f)(void *, int) = nfn("user32.dll", nm); return (uint32_t)f(P(a[0]), dlgidx(a[0], (int)a[1])); }
+static uint64_t gwl(uint32_t *a, const char *nm) {
+    if (!a[0]) { set_last_error(1400); return 0; }  /* ERROR_INVALID_WINDOW_HANDLE */
+    WINAPI64 int64_t (*f)(void *, int) = nfn("user32.dll", nm);
+    return (uint32_t)f(P(a[0]), dlgidx(a[0], (int)a[1]));
+}
 static uint64_t swl(uint32_t *a, const char *nm) {
+    if (!a[0]) { set_last_error(1400); return 0; }
     WINAPI64 int64_t (*f)(void *, int, int64_t) = nfn("user32.dll", nm); int i = dlgidx(a[0], (int)a[1]);
     int64_t v = i == 0 && is_dialog(a[0]) ? (int64_t)(int32_t)a[2] : (int64_t)(uint64_t)a[2];
     return (uint32_t)f(P(a[0]), i, v);
