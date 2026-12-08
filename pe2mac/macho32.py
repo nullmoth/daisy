@@ -105,6 +105,10 @@ class MachO:
         # defined symbols in code: what other images and the loader may call by name
         code_sects = {i + 1 for i, s in enumerate(self.sections) if s[5]}
         self.exports = {n: v for n, t, s, _, v in self.syms if t & 0x0e == 0x0e and s in code_sects and not t & 0xe0}
+        # defined external symbols in data: variables other images import through pointer slots (a framework's
+        # NSString constants: KBStylesManagerDidUpdateAvailableStylesNotification). Unbound, the importer read the
+        # bytes of a missing-function stub as the variable's value, so these constants came out nil.
+        self.data_exports = {n: v for n, t, s, _, v in self.syms if t & 0x0e == 0x0e and t & 0x01 and s not in code_sects and not t & 0xe0}
         # import stubs and pointer slots: address -> symbol name
         self.stubs, self.slots = {}, {}
         for s in self.msects:
@@ -244,6 +248,13 @@ class MRewriter(Rewriter):
         self.import_targets = set(img.stubs)
         self.sure = set()             # jump-table targets from tables of known length: code beyond doubt
         self.pc_thunks = {}           # address of a "mov reg, [esp]; ret" helper -> the register it loads
+
+    NORETURN = {'_abort', '_exit', '__exit', '___assert_rtn', '___stack_chk_fail', '_objc_exception_throw',
+                '_objc_exception_rethrow', '_objc_terminate', '___cxa_throw', '___cxa_rethrow', '__Unwind_Resume',
+                '_longjmp', '__longjmp', '_siglongjmp', '_pthread_exit', '_err', '_errx', '_verr', '_verrx'}
+
+    def import_noreturn(self, rva):
+        return self.pe.stubs.get(rva) in self.NORETURN
 
     def is_pc_thunk(self, rva):
         if rva in self.pc_thunks:
@@ -488,13 +499,27 @@ class MRewriter(Rewriter):
             # added to it, and the result is jumped to. R holds the address the function took of itself, whichever
             # register that has moved to, so the value used is the function's own-address point, not a tracked register.
             if m in ('mov', 'add') and mem.index and mem.scale == 4 and mem.base and fn_pc is not None and ops[0].type == X.X86_OP_REG:
-                dst = ops[0].reg; seq = [self.insns.get(nxt)]
-                if seq[0] is not None:
-                    seq.append(self.insns.get(nxt + seq[0].size))
+                dst = ops[0].reg; seq = []; a = nxt
+                for _ in range(8):                # the instructions that follow, up to the jump
+                    q = self.insns.get(a)
+                    if q is None:
+                        break
+                    seq.append(q); a += q.size
                 is_jmp = lambda q: q is not None and q.mnemonic == 'jmp' and q.operands[0].type == X.X86_OP_REG and q.operands[0].reg == dst
                 is_add = lambda q: q is not None and q.mnemonic == 'add' and len(q.operands) == 2 and q.operands[0].type == X.X86_OP_REG and q.operands[0].reg == dst \
                     and q.operands[1].type == X.X86_OP_REG and q.operands[1].reg == mem.base
-                if (m == 'add' and dst == mem.base and is_jmp(seq[0])) or (m == 'mov' and is_add(seq[0]) and is_jmp(seq[1])):
+                def jmp_soon(qs):
+                    """the jump through dst, with only instructions that leave dst alone before it (a compiler may
+                    schedule the function's other work between the add and the jump: Scrivener's outliner does)"""
+                    for q in qs[:6]:
+                        if is_jmp(q):
+                            return True
+                        if q.mnemonic in ('jmp', 'ret', 'call') or q.mnemonic.startswith('j'):
+                            return False
+                        if q.operands and q.operands[0].type == X.X86_OP_REG and q.operands[0].reg == dst and q.mnemonic not in ('cmp', 'test', 'push'):
+                            return False
+                    return False
+                if (m == 'add' and dst == mem.base and jmp_soon(seq)) or (m == 'mov' and seq and is_add(seq[0]) and jmp_soon(seq[1:])):
                     tbl = (fn_pc + mem.disp) & 0xffffffff; bound = 0
                     for jj in range(i - 1, max(i - 12, -1), -1):          # "cmp index, n" then "ja": the table has n + 1 entries
                         pi = self.insns[order[jj]]
@@ -629,12 +654,14 @@ class MRewriter(Rewriter):
         for a in sorted(img.xrelocs):                                 # '+name': the symbol's address is added to the word
             w(f'    .quad {self.prefix}_n{idx["+" + img.xrelocs[a]]}, {a:#x}\n')
         exps = [n for n in sorted(img.exports) if img.exports[n] in self.insns]
+        addr = dict(img.exports); addr.update(img.data_exports)
+        exps += sorted(n for n in img.data_exports if n not in img.exports)
         w('.section __TEXT,__cstring\n')
         for k, n in enumerate(exps):
             w(f'{self.prefix}_x{k}: .asciz "{n}"\n')
         w(f'.data\n.p2align 3\n{self.prefix}_exports:\n')
         for k, n in enumerate(exps):                                  # name, original address: other images bind to these
-            w(f'    .quad {self.prefix}_x{k}, {img.exports[n]:#x}\n')
+            w(f'    .quad {self.prefix}_x{k}, {addr[n]:#x}\n')
         entry = self.L(img.entry_rva) if img.entry_rva in self.insns else '0'
         w(f'.globl _{self.prefix}_mod\n_{self.prefix}_mod:\n    .quad {lo:#x}, {hi:#x}, {self.prefix}_map, {self.prefix}_text0, {entry}\n'
           f'    .quad {self.prefix}_stubs, {ns}, {self.prefix}_slots, {len(img.slots) + len(img.xrelocs)}\n'

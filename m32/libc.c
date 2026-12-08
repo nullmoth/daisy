@@ -5,6 +5,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <limits.h>
 #include <fcntl.h>
 #include <math.h>
 #include <runetype.h>
@@ -138,6 +139,15 @@ MAC(fscanf) {
 
 /* ---- files ---- */
 MAC(fopen)   { return ERR(wrap(fopen(S(0), S(1)))); }
+/* freopen(path, mode, stream): the proxy keeps its address, so the program's stdout/stderr pointers stay good. With
+   M32_TRACE set, the program's stderr is left alone: the trace goes there too. */
+MAC(freopen) {
+    fproxy *p = P(a[2]); if (!a[2]) return 0;
+    if (p->f == stderr && getenv("M32_TRACE")) { fprintf(stderr, "m32: freopen of stderr to %s skipped while tracing\n", a[0] ? S(0) : "(same)"); return a[2]; }
+    FILE *f = freopen(a[0] ? S(0) : NULL, S(1), p->f);
+    if (!f) return 0;
+    p->f = f; return a[2];
+}
 MAC(fclose)  { fproxy *p = P(a[0]); int r = fclose(p->f); lo_free(p); return (uint32_t)r; }
 MAC(fread)   { return (uint32_t)fread(P(a[0]), a[1], a[2], FP(a[3])); }
 MAC(fwrite)  { return (uint32_t)fwrite(P(a[0]), a[1], a[2], FP(a[3])); }
@@ -363,3 +373,18 @@ MAC(getlogin)  { static uint32_t b; struct passwd *p = getpwuid(getuid()); const
 MAC(fdopen)    { return wrap(fdopen((int)a[0], S(1))); }
 MAC(mkstemp)   { int fd = mkstemp(P(a[0])); return fd < 0 ? ERR((uint32_t)-1) : (uint32_t)fd; }
 MAC(pause)     { return (uint32_t)pause(); }
+
+/* odds and ends Scrivener imports */
+MAC(fminf)   { float x, y; memcpy(&x, a, 4); memcpy(&y, a + 1, 4); return ret_double(fminf(x, y)); }
+MAC(fmodf)   { float x, y; memcpy(&x, a, 4); memcpy(&y, a + 1, 4); return ret_double(fmodf(x, y)); }
+MAC(__strncpy_chk) { if (a[2] > a[3]) m32_fatal("strncpy of %u bytes into %u", a[2], a[3]); strncpy(P(a[0]), S(1), a[2]); return a[0]; }
+MAC(strcspn) { return (uint32_t)strcspn(S(0), S(1)); }
+MAC(random)  { return (uint32_t)random(); }
+MAC(srandom) { srandom(a[0]); return 0; }
+MAC(getcwd) {                /* (buf, size): a NULL buffer gets one allocated low, as libc does */
+    char tmp[PATH_MAX]; if (!getcwd(tmp, sizeof tmp)) return ERR(0);
+    size_t n = strlen(tmp) + 1;
+    if (!a[0]) return A32(lo_strdup(tmp));
+    if (a[1] < n) { errno = ERANGE; return ERR(0); }
+    memcpy(P(a[0]), tmp, n); return a[0];
+}

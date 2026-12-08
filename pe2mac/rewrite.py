@@ -250,6 +250,10 @@ class PE:
 
 
 class Rewriter:
+    def import_noreturn(self, rva):
+        """True for an import stub whose function never returns (a format whose imports have names says which)"""
+        return False
+
     def __init__(self, pe, prefix):
         global REG
         self.pe, self.prefix = pe, prefix
@@ -308,7 +312,10 @@ class Rewriter:
                 if m in JCC or m in ('jecxz', 'jmp', 'call') or m in LOOPS:
                     op = insn.operands[0]
                     if op.type == X.X86_OP_IMM and op.imm - pe.base in self.import_targets:
-                        pass                                   # an import stub: bound by name, there is nothing to decode
+                        # an import stub: bound by name, there is nothing to decode; one that never returns (abort,
+                        # objc_exception_throw) ends the path: what follows may be a jump table
+                        if m == 'call' and self.import_noreturn(op.imm - pe.base):
+                            new[rva] = insn; break
                     elif op.type == X.X86_OP_IMM:
                         if m == 'call':
                             self.entries.add(op.imm - pe.base)

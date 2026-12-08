@@ -19,6 +19,13 @@ static uint64_t ret_float(float f) { return ret_double(f); }      /* x87, as the
 static uint32_t own(CFTypeRef o) { return o ? H(o) : 0; }   /* a created object: the program owns it and releases it (handles hold no reference) */
 
 /* ---------------------------------------------------------------- paths */
+MAC(CGWindowLevelForKey)       { return (uint32_t)CGWindowLevelForKey((CGWindowLevelKey)a[0]); }   /* an int32 level: the same keys and levels */
+/* display fades, as around a full-screen switch: a token is a uint32 on both sides */
+MAC(CGAcquireDisplayFadeReservation) { CGDisplayFadeReservationToken t = 0; CGError e = CGAcquireDisplayFadeReservation(FL(a, 0), &t); if (a[1]) *(uint32_t *)P(a[1]) = t; return (uint32_t)e; }
+MAC(CGReleaseDisplayFadeReservation) { return (uint32_t)CGReleaseDisplayFadeReservation(a[0]); }
+MAC(CGDisplayFade) { return (uint32_t)CGDisplayFade(a[0], FL(a, 1), FL(a, 2), FL(a, 3), FL(a, 4), FL(a, 5), FL(a, 6), a[7]); }
+MAC(CGMainDisplayID)          { return CGMainDisplayID(); }
+MAC(CGDisplayPixelsHigh)      { return (uint32_t)CGDisplayPixelsHigh(a[0]); }
 MAC(CGContextBeginPath)        { CGContextBeginPath(CGC(0)); return 0; }
 MAC(CGContextClosePath)        { CGContextClosePath(CGC(0)); return 0; }
 MAC(CGContextMoveToPoint)      { CGContextMoveToPoint(CGC(0), FL(a, 1), FL(a, 2)); return 0; }
@@ -89,6 +96,7 @@ MAC(CGColorCreateGenericGray)  { return own(CGColorCreateGenericGray(FL(a, 0), F
 MAC(CGColorCreate)             { CGFloat q[5]; colours(P(a[1]), q, 5); return own(CGColorCreate((CGColorSpaceRef)m32_o(a[0]), q)); }
 MAC(CGColorRelease)            { if (a[0]) CFRelease(CF(a[0])); return 0; }
 MAC(CGColorSpaceCreateWithName) { return own(CGColorSpaceCreateWithName((CFStringRef)O(a[0]))); }
+MAC(CGColorSpaceGetNumberOfComponents) { return (uint32_t)CGColorSpaceGetNumberOfComponents((CGColorSpaceRef)m32_o(a[0])); }
 /* a ColorSync profile only ever named the generic RGB space here (CMOpenProfile with the system profile) */
 MAC(CMOpenProfile)             { if (a[0]) *(uint32_t *)P(a[0]) = 0x434d5052; return 0; }
 MAC(CMCloseProfile)            { return 0; }
@@ -120,6 +128,56 @@ MAC(CGDataProviderCreateSequential) {
     CGDataProviderSequentialCallbacks n = {0, seq_get, seq_skip, seq_rewind, seq_release};
     return own(CGDataProviderCreateSequential(s, &n));
 }
+
+/* gradients: a CGFunction whose evaluate callback is the program's {version, evaluate, releaseInfo}; CGFloat is a
+   float in its view, so each call goes through low float buffers */
+typedef struct { uint32_t info, eval, release; size_t nin, nout; } fncb;
+static void fn_eval(void *i, const CGFloat *in, CGFloat *out) {
+    fncb *f = i; float *lo = lo_alloc((uint32_t)((f->nin + f->nout) * 4), 1);
+    for (size_t k = 0; k < f->nin; k++) lo[k] = (float)in[k];
+    uint32_t args[3] = {f->info, A32(lo), A32(lo + f->nin)}; m32_call(f->eval, args, 3);
+    for (size_t k = 0; k < f->nout; k++) out[k] = lo[f->nin + k];
+    lo_free(lo);
+}
+static void fn_release(void *i) { fncb *f = i; if (f->release) { uint32_t args[1] = {f->info}; m32_call(f->release, args, 1); } free(f); }
+MAC(CGFunctionCreate) {   /* (info, domainDimension, domain, rangeDimension, range, callbacks) */
+    const uint32_t *cb = P(a[5]); if (!cb || !cb[1]) return 0;
+    fncb *f = calloc(1, sizeof *f); f->info = a[0]; f->eval = cb[1]; f->release = cb[2]; f->nin = a[1]; f->nout = a[3];
+    CGFloat dom[16], rng[64]; const float *d = P(a[2]), *r = P(a[4]);
+    if (f->nin > 8 || f->nout > 32) { free(f); return 0; }
+    for (size_t k = 0; d && k < 2 * f->nin; k++) dom[k] = d[k];
+    for (size_t k = 0; r && k < 2 * f->nout; k++) rng[k] = r[k];
+    CGFunctionCallbacks n = {0, fn_eval, fn_release};
+    return own(CGFunctionCreate(f, f->nin, d ? dom : NULL, f->nout, r ? rng : NULL, &n));
+}
+MAC(CGFunctionRelease)       { if (a[0]) CFRelease(CF(a[0])); return 0; }
+MAC(CGShadingCreateAxial)    { return own(CGShadingCreateAxial((CGColorSpaceRef)m32_o(a[0]), CGPointMake(FL(a, 1), FL(a, 2)), CGPointMake(FL(a, 3), FL(a, 4)), (CGFunctionRef)m32_o(a[5]), a[6] & 0xff, a[7] & 0xff)); }
+MAC(CGShadingCreateRadial)   { return own(CGShadingCreateRadial((CGColorSpaceRef)m32_o(a[0]), CGPointMake(FL(a, 1), FL(a, 2)), FL(a, 3), CGPointMake(FL(a, 4), FL(a, 5)), FL(a, 6), (CGFunctionRef)m32_o(a[7]), a[8] & 0xff, a[9] & 0xff)); }
+MAC(CGShadingRelease)        { if (a[0]) CFRelease(CF(a[0])); return 0; }
+MAC(CGContextDrawShading)    { CGContextDrawShading(CGC(0), (CGShadingRef)m32_o(a[1])); return 0; }
+
+/* PDF documents, pages and their dictionaries; a page or dictionary handle is borrowed from its document */
+MAC(CGPDFDocumentCreateWithProvider) { return own(CGPDFDocumentCreateWithProvider((CGDataProviderRef)m32_o(a[0]))); }
+MAC(CGPDFDocumentRelease)    { if (a[0]) CFRelease(CF(a[0])); return 0; }
+MAC(CGPDFDocumentGetNumberOfPages) { return (uint32_t)CGPDFDocumentGetNumberOfPages((CGPDFDocumentRef)m32_o(a[0])); }
+MAC(CGPDFDocumentGetPage)    { CGPDFPageRef p = CGPDFDocumentGetPage((CGPDFDocumentRef)m32_o(a[0]), a[1]); return p ? H(p) : 0; }
+MAC(CGPDFPageGetDictionary)  { CGPDFDictionaryRef d = CGPDFPageGetDictionary((CGPDFPageRef)m32_o(a[0])); return d ? H(d) : 0; }
+MAC(CGPDFDictionaryGetDictionary) {
+    CGPDFDictionaryRef d = NULL; bool ok = CGPDFDictionaryGetDictionary((CGPDFDictionaryRef)m32_o(a[0]), P(a[1]), &d);
+    if (ok && a[2]) *(uint32_t *)P(a[2]) = d ? H(d) : 0; return ok;
+}
+MAC(CGPDFDictionaryGetNumber) {
+    CGPDFReal v = 0; bool ok = CGPDFDictionaryGetNumber((CGPDFDictionaryRef)m32_o(a[0]), P(a[1]), &v);
+    if (ok && a[2]) *(float *)P(a[2]) = (float)v; return ok;
+}
+
+/* a screen or window capture: gone from the macOS 15 SDK, so looked up at run time (nil where it is missing
+   or screen recording is not allowed, as the call itself answers then) */
+MAC(CGWindowListCreateImage) {
+    static CGImageRef (*f)(CGRect, CGWindowListOption, CGWindowID, CGWindowImageOption);
+    if (!f) f = dlsym(RTLD_DEFAULT, "CGWindowListCreateImage"); if (!f) return 0;
+    return own(f(CGRectMake(FL(a, 0), FL(a, 1), FL(a, 2), FL(a, 3)), a[4], a[5], a[6]));
+}
 MAC(CGDataProviderCreateWithURL) { return own(CGDataProviderCreateWithURL((CFURLRef)O(a[0]))); }
 MAC(CGDataProviderCreateWithCFData) { return own(CGDataProviderCreateWithCFData((CFDataRef)O(a[0]))); }
 MAC(CGImageSourceCreateWithURL)  { return own(CGImageSourceCreateWithURL((CFURLRef)O(a[0]), (CFDictionaryRef)O(a[1]))); }
@@ -147,6 +205,7 @@ MAC(CTLineGetTypographicBounds) {  /* (line, CGFloat *ascent, *descent, *leading
     return ret_double(w);
 }
 PE2_REG(mac, CTLineGetImageBounds, 4, 0, 0) { CGRect r = CTLineGetImageBounds((CTLineRef)O(a[1]), CGC(2)); float *o = P(a[0]); o[0] = r.origin.x; o[1] = r.origin.y; o[2] = r.size.width; o[3] = r.size.height; return a[0]; }
+PE2_REG(mac, CGContextGetClipBoundingBox, 4, 0, 0) { CGRect r = CGContextGetClipBoundingBox(CGC(1)); float *o = P(a[0]); o[0] = r.origin.x; o[1] = r.origin.y; o[2] = r.size.width; o[3] = r.size.height; return a[0]; }
 MAC(CTLineGetStringIndexForPosition) { return (uint32_t)CTLineGetStringIndexForPosition((CTLineRef)O(a[0]), CGPointMake(FL(a, 1), FL(a, 2))); }
 MAC(CTLineGetOffsetForStringIndex) { CGFloat s = 0; double x = CTLineGetOffsetForStringIndex((CTLineRef)O(a[0]), (CFIndex)(int32_t)a[1], &s); if (a[2]) *(float *)P(a[2]) = (float)s; return ret_float((float)x); }
 
@@ -286,4 +345,52 @@ MAC(_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE5eraseEmm) {
     uint8_t *s = P(a[0]); uint32_t size = ls_size(s), pos = a[1], n = a[2];
     if (pos > size) return a[0]; if (n > size - pos) n = size - pos;
     char *d = ls_data(s); memmove(d + pos, d + pos + n, size - pos - n); ls_set_size(s, size - n); return a[0];
+}
+
+/* ---------------------------------------------------------------- AppKit geometry and simple drawing
+   NSRect/NSPoint/NSSize by value are 4/2/2 floats on the stack. An NSRect result goes through a hidden pointer
+   (a[0], popped by the callee); an NSPoint, NSSize or NSRange result comes back in edx:eax. */
+static inline NSRect NR(const uint32_t *a, int i) { return NSMakeRect(FL(a, i), FL(a, i + 1), FL(a, i + 2), FL(a, i + 3)); }
+static inline NSPoint NPT(const uint32_t *a, int i) { return NSMakePoint(FL(a, i), FL(a, i + 1)); }
+static inline NSSize NSZ(const uint32_t *a, int i) { return NSMakeSize(FL(a, i), FL(a, i + 1)); }
+static void put_rect(uint32_t p, NSRect r) { float *f = P(p); if (f) { f[0] = r.origin.x; f[1] = r.origin.y; f[2] = r.size.width; f[3] = r.size.height; } }
+static uint64_t ret_pair(float x, float y) { uint32_t u, v; memcpy(&u, &x, 4); memcpy(&v, &y, 4); return u | (uint64_t)v << 32; }
+static uint64_t ret_range(NSRange r) { return (uint32_t)r.location | (uint64_t)(uint32_t)r.length << 32; }
+
+MAC(NSEqualRects)       { return NSEqualRects(NR(a, 0), NR(a, 4)); }
+MAC(NSEqualPoints)      { return NSEqualPoints(NPT(a, 0), NPT(a, 2)); }
+MAC(NSEqualSizes)       { return NSEqualSizes(NSZ(a, 0), NSZ(a, 2)); }
+MAC(NSContainsRect)     { return NSContainsRect(NR(a, 0), NR(a, 4)); }
+MAC(NSIntersectsRect)   { return NSIntersectsRect(NR(a, 0), NR(a, 4)); }
+MAC(NSPointInRect)      { return NSPointInRect(NPT(a, 0), NR(a, 2)); }
+MAC(NSMouseInRect)      { return NSMouseInRect(NPT(a, 0), NR(a, 2), a[6] & 0xff); }
+PE2_REG(mac, NSIntersectionRect, 4, 0, 0) { put_rect(a[0], NSIntersectionRect(NR(a, 1), NR(a, 5))); return a[0]; }
+PE2_REG(mac, NSUnionRect, 4, 0, 0)        { put_rect(a[0], NSUnionRect(NR(a, 1), NR(a, 5))); return a[0]; }
+PE2_REG(mac, NSInsetRect, 4, 0, 0)        { put_rect(a[0], NSInsetRect(NR(a, 1), FL(a, 5), FL(a, 6))); return a[0]; }
+PE2_REG(mac, NSOffsetRect, 4, 0, 0)       { put_rect(a[0], NSOffsetRect(NR(a, 1), FL(a, 5), FL(a, 6))); return a[0]; }
+PE2_REG(mac, NSIntegralRect, 4, 0, 0)     { put_rect(a[0], NSIntegralRect(NR(a, 1))); return a[0]; }
+PE2_REG(mac, NSRectFromString, 4, 0, 0)   { put_rect(a[0], NSRectFromString(O(a[1]))); return a[0]; }
+MAC(NSDivideRect) {         /* (rect, NSRect *slice, NSRect *remainder, amount, edge) */
+    NSRect s, r; NSDivideRect(NR(a, 0), &s, &r, FL(a, 6), (NSRectEdge)a[7]);
+    put_rect(a[4], s); put_rect(a[5], r); return 0;
+}
+MAC(NSPointFromString)  { NSPoint p = NSPointFromString(O(a[0])); return ret_pair(p.x, p.y); }
+MAC(NSSizeFromString)   { NSSize s = NSSizeFromString(O(a[0])); return ret_pair(s.width, s.height); }
+MAC(NSStringFromRect)   { return H(NSStringFromRect(NR(a, 0))); }
+MAC(NSIntersectionRange) { return ret_range(NSIntersectionRange(NSMakeRange(a[0], a[1]), NSMakeRange(a[2], a[3]))); }
+MAC(NSUnionRange)       { return ret_range(NSUnionRange(NSMakeRange(a[0], a[1]), NSMakeRange(a[2], a[3]))); }
+MAC(NSRectFill)         { NSRectFill(NR(a, 0)); return 0; }
+MAC(NSRectFillUsingOperation) { NSRectFillUsingOperation(NR(a, 0), (NSCompositingOperation)a[4]); return 0; }
+MAC(NSFrameRect)        { NSFrameRect(NR(a, 0)); return 0; }
+MAC(NSFrameRectWithWidth) { NSFrameRectWithWidth(NR(a, 0), FL(a, 4)); return 0; }
+PE2_REG(mac, NSDrawTiledRects, 4, 0, 0) {   /* (NSRect *result, bounds, clip, const NSRectEdge *sides, const CGFloat *grays, count) */
+    uint32_t n = a[11]; const int32_t *s32 = P(a[9]); const float *g32 = P(a[10]);
+    if (n > 64 || (n && (!s32 || !g32))) { put_rect(a[0], NR(a, 1)); return a[0]; }
+    NSRectEdge sides[64]; CGFloat grays[64];
+    for (uint32_t i = 0; i < n; i++) sides[i] = (NSRectEdge)s32[i], grays[i] = g32[i];
+    put_rect(a[0], NSDrawTiledRects(NR(a, 1), NR(a, 5), sides, grays, n)); return a[0];
+}
+MAC(NSDrawThreePartImage) { /* (frame, start, fill, end, vertical, op, alpha, flipped) */
+    NSDrawThreePartImage(NR(a, 0), O(a[4]), O(a[5]), O(a[6]), a[7] & 0xff, (NSCompositingOperation)a[8], FL(a, 9), a[10] & 0xff);
+    return 0;
 }

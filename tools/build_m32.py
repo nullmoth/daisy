@@ -5,6 +5,22 @@ import sys; sys.dont_write_bytecode = True
 import os, re, subprocess
 H = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); sys.path.insert(0, H)
 from pe2mac.macho32 import MachO
+def sdk_of(path):
+    """the SDK the program was built with (LC_VERSION_MIN_MACOSX or LC_BUILD_VERSION), as "10.10"; 10.6 when it says none"""
+    import struct
+    b = open(path, 'rb').read(); o = 0
+    if b[:4] == b'\xca\xfe\xba\xbe':                  # a universal binary: its i386 part
+        for i in range(struct.unpack('>I', b[4:8])[0]):
+            cpu, _, off, _, _ = struct.unpack('>5I', b[8 + 20 * i:28 + 20 * i])
+            if cpu == 7: o = off
+    if b[o:o + 4] != b'\xce\xfa\xed\xfe': return '10.6'
+    n, p, sdk = struct.unpack('<I', b[o + 16:o + 20])[0], o + 28, 0
+    for _ in range(n):
+        cmd, size = struct.unpack('<II', b[p:p + 8])
+        if cmd == 0x24: sdk = struct.unpack('<I', b[p + 12:p + 16])[0]
+        if cmd == 0x32: sdk = struct.unpack('<I', b[p + 16:p + 20])[0]
+        p += size
+    return f'{sdk >> 16}.{(sdk >> 8) & 255}' if sdk >= 0xa0600 else '10.6'
 args = sys.argv[1:]; libs = []
 plugin = '--plugin' in args                     # a plug-in bundle: no main; the runtime's plug-in host drives it
 if plugin: args.remove('--plugin')
@@ -42,11 +58,15 @@ for k, path in enumerate(images):
 mods = ''.join(f'extern const m32_mod m{k}_mod;\n' for k in range(len(images)))
 open(out + '/gen.c', 'w').write(f'#include "m32.h"\n{mods}const m32_mod *const m32_modules[] = {{{", ".join(f"&m{k}_mod" for k in range(len(images)))}, 0}};\n'
                                 f'const uint32_t m32_main = {main_at};\nconst uint32_t m32_main_kind = {kind};\n')
+# AppKit keeps the behaviour of the SDK a program was built with (the light appearance, views that clip their
+# drawing to their bounds, ...): the new executable says the original program's SDK, not the one it is linked with
+# (with macOS 14's views that do not clip, Scrivener's binder footer covered the whole binder)
+flags += [f'-Wl,-platform_version,macos,13.0,{sdk_of(src)}']
 rt = [f'{H}/m32/{x}' for x in sorted(os.listdir(H + '/m32')) if x.endswith(('.c', '.m', '.s'))] + [H + '/runtime/glue.s', H + '/runtime/lowheap.c']
 cmd = ['clang', '-target', 'x86_64-apple-macos13', '-O1', '-g', '-w', '-I', H + '/m32', '-I', H + '/runtime', f'-ffile-prefix-map={H}=.', f'-ffile-prefix-map={out}=.',
        '-o', out + '/program'] + [f'{out}/{x}{k}.s' for k in range(len(images)) for x in ('m', 'image')] + [out + '/gen.c'] + rt + flags + \
       ['-Wl,-pagezero_size,0x1000', '-Wl,-image_base,0xa0000000', '-Wl,-no_pie', '-Wl,-no_fixup_chains', '-Wl,-w',
-       '-framework', 'Cocoa', '-framework', 'AudioToolbox', '-framework', 'AVFoundation', '-framework', 'QuartzCore', '-framework', 'ImageIO', '-framework', 'CoreGraphics', '-framework', 'Carbon', '-framework', 'Quartz', '-lffi']
+       '-framework', 'Cocoa', '-framework', 'AudioToolbox', '-framework', 'AVFoundation', '-framework', 'QuartzCore', '-framework', 'ImageIO', '-framework', 'CoreGraphics', '-framework', 'Carbon', '-framework', 'Quartz', '-framework', 'Security', '-framework', 'IOKit', '-framework', 'DiskArbitration', '-framework', 'SystemConfiguration', '-lffi']
 r = subprocess.run(cmd, capture_output=True, text=True)
 print('\n'.join(l for l in r.stderr.splitlines() if 'error' in l or 'ndefined' in l or '"_' in l or 'referenced from' in l)[:3000] if r.returncode else 'linked ' + out + '/program')
 sys.exit(r.returncode)

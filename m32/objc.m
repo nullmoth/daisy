@@ -22,13 +22,19 @@
    selector name decides (time intervals, "Double", "LongLong" and file offsets keep 64 bits). Methods the program
    implements carry their own exact 32-bit encodings. */
 #import <Cocoa/Cocoa.h>
+#include <malloc/malloc.h>
+#include <mach/mach_vm.h>
 #include <objc/runtime.h>
 #include <objc/message.h>
 #include <ffi/ffi.h>
 #include <dlfcn.h>
 #include <mach-o/loader.h>
+#include <mach/mach.h>
 #include <pthread.h>
+#include <setjmp.h>
+#include <objc/objc-sync.h>
 #include "m32.h"
+static void deliver(uint32_t exc) __attribute__((noreturn));   /* an exception into the program's innermost @try */
 
 static pthread_mutex_t g_lock;
 static int g_trace;
@@ -201,7 +207,7 @@ static uint32_t cls_handle(Class c) {
 /* ---------------------------------------------------------------- types: one node describes a value in both views */
 enum { K_V, K_INT, K_FLT, K_OBJ, K_SEL, K_STR, K_PTR, K_ST, K_FN, K_OPAQUE };
 typedef struct tn {
-    uint8_t k, s32, s64, a32, a64, sgn;
+    uint8_t k, s32, s64, a32, a64, sgn, blk;   /* blk: an object that is a block (@?) */
     uint16_t n;                 /* struct: fields */
     struct tn **f; uint16_t *o32, *o64;
     struct tn *pt;              /* pointer: what it points to (NULL: unknown) */
@@ -279,7 +285,7 @@ static tn *parse(const char **pp, int abi, int ctx, const char *sel) {
     case 'D': t = mk(K_FLT, 12, 16); break;
     case 'v': t = mk(K_V, 0, 0); break;
     case '@': t = mk(K_OBJ, 4, 8);
-        if (*p == '?') p++; else if (*p == '"') { p++; while (*p && *p != '"') p++; if (*p) p++; }
+        if (*p == '?') { p++; t->blk = 1; } else if (*p == '"') { p++; while (*p && *p != '"') p++; if (*p) p++; }
         break;
     case '#': t = mk(K_OBJ, 4, 8); break;
     case ':': t = mk(K_SEL, 4, 8); break;
@@ -336,21 +342,38 @@ static int needs_conv(const tn *t) {
 
 static int64_t rd_int(const void *p, int s, int sg) {
     switch (s) { case 1: return sg ? *(int8_t *)p : *(uint8_t *)p; case 2: return sg ? *(int16_t *)p : *(uint16_t *)p;
-                 case 4: return sg ? *(int32_t *)p : *(uint32_t *)p; default: return *(int64_t *)p; }
+                 case 4: return sg ? (int64_t)*(int32_t *)p : (int64_t)*(uint32_t *)p;   /* each side widened: int32_t ? uint32_t is unsigned */ default: return *(int64_t *)p; }
 }
 static void wr_int(void *p, int s, int64_t v) { memcpy(p, &v, s); }   /* little-endian: the low bytes */
 static double rd_flt(const void *p, int s) { if (s == 4) return *(float *)p; if (s == 8) return *(double *)p; return (double)*(long double *)p; }
 static void wr_flt(void *p, int s, double v) { if (s == 4) *(float *)p = (float)v; else if (s == 8) *(double *)p = v; else { long double l = v; memcpy(p, &l, 10); } }
 
+static id block_in(uint32_t b32);
+/* a native pointer above 4 GB the program only holds and hands back (an NSModalSession, a context or info
+   pointer): it gets a low token of its own, a zeroed block, and the token turns back into the pointer on the way
+   out. Tokens are never freed: one per distinct pointer. */
+static hmap g_p2t, g_t2p;
+static uint32_t ptr_token(uint64_t v) {
+    uint64_t t; pthread_once(&g_once, lock_init); pthread_mutex_lock(&g_lock);
+    if (!hget(&g_p2t, v, &t)) { t = A32(lo_alloc(16, 1)); hput(&g_p2t, v, t); hput(&g_t2p, t, v); }
+    pthread_mutex_unlock(&g_lock); return (uint32_t)t;
+}
+static int is_token(uint32_t u) { uint64_t v; if (!u) return 0; pthread_mutex_lock(&g_lock); int f = hget(&g_t2p, u, &v); pthread_mutex_unlock(&g_lock); return f; }
+static uint64_t ptr_back(uint32_t u) {
+    uint64_t v; if (!u) return 0;
+    pthread_mutex_lock(&g_lock); int found = hget(&g_t2p, u, &v); pthread_mutex_unlock(&g_lock);
+    return found ? v : u;
+}
 static void to64(const tn *t, const uint8_t *s, uint8_t *d) {
     switch (t->k) {
     case K_INT: { int64_t v = rd_int(s, t->s32, t->sgn);
         if (t->s32 == 4 && t->s64 == 8 && (uint32_t)v == 0x7fffffff) v = INT64_MAX;     /* NSNotFound */
         wr_int(d, t->s64, v); break; }
     case K_FLT: wr_flt(d, t->s64, rd_flt(s, t->s32)); break;
-    case K_OBJ: { id o = O(*(uint32_t *)s); memcpy(d, &o, 8); break; }
+    case K_OBJ: { id o = t->blk ? block_in(*(uint32_t *)s) : O(*(uint32_t *)s); memcpy(d, &o, 8); break; }
     case K_SEL: { SEL x = sel64(*(uint32_t *)s); memcpy(d, &x, 8); break; }
-    case K_STR: case K_PTR: case K_FN: { uint64_t v = *(uint32_t *)s; memcpy(d, &v, 8); break; }
+    case K_STR: { uint64_t v = *(uint32_t *)s; memcpy(d, &v, 8); break; }
+    case K_PTR: case K_FN: { uint64_t v = ptr_back(*(uint32_t *)s); memcpy(d, &v, 8); break; }
     case K_ST: for (int i = 0; i < t->n; i++) to64(t->f[i], s + t->o32[i], d + t->o64[i]); break;
     case K_OPAQUE: memcpy(d, s, t->s32 < t->s64 ? t->s32 : t->s64); break;
     }
@@ -366,7 +389,7 @@ static void to32(const tn *t, const uint8_t *s, uint8_t *d) {
     case K_SEL: { SEL x; memcpy(&x, s, 8); *(uint32_t *)d = sel32(x); break; }
     case K_STR: { uint64_t v; memcpy(&v, s, 8); *(uint32_t *)d = v >> 32 ? low_copy((void *)v, strlen((char *)v) + 1) : (uint32_t)v; break; }
     case K_PTR: case K_FN: { uint64_t v; memcpy(&v, s, 8);
-        if (v >> 32) { fprintf(stderr, "m32 objc: a native pointer above 4 GB (%#llx) cannot be given to the program; it gets 0\n", v); v = 0; }
+        if (v >> 32) v = ptr_token(v);
         *(uint32_t *)d = (uint32_t)v; break; }
     case K_ST: for (int i = 0; i < t->n; i++) to32(t->f[i], s + t->o64[i], d + t->o32[i]); break;
     case K_OPAQUE: memcpy(d, s, t->s32 < t->s64 ? t->s32 : t->s64); break;
@@ -388,6 +411,7 @@ static void var_kind_of(const char *sel, sig *g) {
     size_t cl = strlen(comp);
     if ((cl >= 6 && !strcasecmp(comp + cl - 6, "format"))) { g->var_kind = 1; g->var_at = 2 + parts; }
     else if ((cl >= 7 && !strcmp(comp + cl - 7, "Objects")) || (cl >= 14 && !strcmp(comp + cl - 14, "ObjectsAndKeys"))) { g->var_kind = 2; g->var_at = 2 + parts; }
+    else if (cl >= 18 && !strcmp(comp + cl - 18, "ColorsAndLocations")) { g->var_kind = 3; g->var_at = 2 + parts; }   /* NSGradient: (location, color)... nil */
 }
 static sig *sig_parse(const char *enc, int abi, const char *sel, const char *enc32) {
     sig *g = calloc(1, sizeof *g);
@@ -404,6 +428,8 @@ static sig *sig_parse(const char *enc, int abi, const char *sel, const char *enc
     g->at = malloc((n ? n : 1) * sizeof(ffi_type *));
     for (int i = 0; i < n; i++) { g->at[i] = g->a[i]->ft; if (i >= 2) g->words += words32(g->a[i]); }
     var_kind_of(sel, g);
+    /* a format or a list's first object is an object: -setLocalizesFormat:(BOOL) only sounds like -appendFormat: */
+    if (g->var_kind && (n < 3 || g->a[n - 1]->k != K_OBJ)) { g->var_kind = 0; g->var_at = -1; }
     if (ffi_prep_cif(&g->cif, FFI_DEFAULT_ABI, n, g->ret->ft, g->at) != FFI_OK) { free(g); return NULL; }
     return g;
 }
@@ -430,8 +456,10 @@ static sig *native_sig(Class cls, SEL sel, id self) {
 }
 
 /* ---------------------------------------------------------------- variable argument lists */
-typedef struct { ffi_type *t[64]; void *v[64]; uint64_t store[64]; int n; } vargs;
-static void va_add(vargs *x, ffi_type *t, uint64_t bits) { if (x->n >= 64) return; x->store[x->n] = bits; x->t[x->n] = t; x->v[x->n] = &x->store[x->n]; x->n++; }
+/* room for long lists: Scrivener's page layout defaults are one dictionaryWithObjectsAndKeys: of 60 objects and keys */
+#define VA_MAX 512
+typedef struct { ffi_type *t[VA_MAX]; void *v[VA_MAX]; uint64_t store[VA_MAX]; int n; } vargs;
+static void va_add(vargs *x, ffi_type *t, uint64_t bits) { if (x->n >= VA_MAX) return; x->store[x->n] = bits; x->t[x->n] = t; x->v[x->n] = &x->store[x->n]; x->n++; }
 /* printf/NSString-format arguments from the 32-bit stack, each widened the way the 64-bit callee reads it */
 static void va_format(vargs *x, const char *f, const uint32_t *va) {
     int k = 0;
@@ -464,12 +492,13 @@ static void va_format(vargs *x, const char *f, const uint32_t *va) {
 }
 uint32_t m32_fmt_string(uint32_t fmt, const uint32_t *va) {
     NSString *f = O(fmt); if (!f) return 0;
-    vargs x = {0};
+    vargs *x = calloc(1, sizeof *x);            /* on the heap: this may run on the program's stack */
     id cls = [NSString class]; SEL s = @selector(stringWithFormat:);
-    va_add(&x, &ffi_type_pointer, (uint64_t)(uintptr_t)cls); va_add(&x, &ffi_type_pointer, (uint64_t)(uintptr_t)s); va_add(&x, &ffi_type_pointer, (uint64_t)(uintptr_t)f);
-    va_format(&x, f.UTF8String, va);
+    va_add(x, &ffi_type_pointer, (uint64_t)(uintptr_t)cls); va_add(x, &ffi_type_pointer, (uint64_t)(uintptr_t)s); va_add(x, &ffi_type_pointer, (uint64_t)(uintptr_t)f);
+    va_format(x, f.UTF8String, va);
     ffi_cif cif; id r = nil;
-    if (ffi_prep_cif_var(&cif, FFI_DEFAULT_ABI, 3, x.n, &ffi_type_pointer, x.t) == FFI_OK) ffi_call(&cif, FFI_FN(objc_msgSend), &r, x.v);
+    if (ffi_prep_cif_var(&cif, FFI_DEFAULT_ABI, 3, x->n, &ffi_type_pointer, x->t) == FFI_OK) ffi_call(&cif, FFI_FN(objc_msgSend), &r, x->v);
+    free(x);
     return H(r);
 }
 
@@ -489,9 +518,32 @@ static void sync_mirrors(id o) {
             if (v) { *(uint32_t *)((uint8_t *)P(h) + pc->mir[i].off) = H(v); object_setIvar(o, pc->mir[i].iv, nil); TR("outlet %s.%s\n", class_getName(c), ivar_getName(pc->mir[i].iv)); }
         }
 }
+static int sel_part_is(const char *sel, int k, const char *name) {    /* the k-th part of a selector is name: */
+    for (; k > 0 && sel; k--) { sel = strchr(sel, ':'); if (sel) sel++; }
+    size_t l = strlen(name);
+    return sel && !strncmp(sel, name, l) && sel[l] == ':';
+}
+/* what an id * or SEL * argument points at when the native caller passes it in: AppKit gives the delegate method
+   menuHasKeyEquivalent:forEvent:target:action: two out-arguments it never set, so their contents are checked before
+   they are converted (an object the program knows, a heap or image address, a tagged pointer; a registered
+   selector) and anything else goes in as nil */
+static int readable(const void *p, size_t n) {
+    uint8_t b[16]; mach_vm_size_t got = 0;
+    return n <= sizeof b && mach_vm_read_overwrite(mach_task_self(), (mach_vm_address_t)(uintptr_t)p, n, (mach_vm_address_t)(uintptr_t)b, &got) == KERN_SUCCESS && got == n;
+}
+static int plausible_in(const tn *t, const void *p) {
+    uint64_t v; memcpy(&v, p, 8); if (!v) return 1;
+    if (t->k == K_SEL) return readable((void *)v, 1) && sel_isMapped((SEL)v);
+    if (t->k != K_OBJ) return 1;
+    if (v & 1) return 1;                                            /* a tagged pointer */
+    uint64_t h; pthread_mutex_lock(&g_lock); int known = hget(&g_o2h, v, &h); pthread_mutex_unlock(&g_lock);
+    if (known) return 1;
+    if (!readable((void *)v, 8)) return 0;
+    Dl_info di; return malloc_zone_from_ptr((void *)v) != NULL || dladdr((void *)v, &di);
+}
 static void closure_fn(ffi_cif *cif, void *ret, void **av, void *ud) {
     pmeth *pm = ud; sig *g = pm->g;
-    uint32_t w[160]; int n = 0; uint8_t *tmp = NULL;
+    uint32_t w[160]; int n = 0; uint8_t *tmp = NULL, *bufs[4]; int nbuf = 0;
     (void)cif;
     if (pm->stret32) { tmp = lo_alloc(g->ret->s32 + 4, 1); w[n++] = A32(tmp); }
     sync_mirrors(*(id *)av[0]);
@@ -500,8 +552,15 @@ static void closure_fn(ffi_cif *cif, void *ret, void **av, void *ud) {
         tn *t = g->a[i]; memset(&w[n], 0, 4 * words32(t));
         if (t->k == K_PTR && t->pt && needs_conv(t->pt)) {        /* a pointer to something shaped differently: a low copy */
             void *p = *(void **)av[i]; uint8_t *lo = NULL;
-            if (p) { lo = lo_alloc(t->pt->s32 + 4, 1); to32(t->pt, p, lo); }
+            if (p) { lo = lo_alloc(t->pt->s32 + 4, 1); if (plausible_in(t->pt, p)) to32(t->pt, p, lo); }
             w[n] = A32(lo);
+        } else if (t->k == K_STR && i + 1 < g->n && g->a[i + 1]->k == K_INT && sel_part_is(sel_getName(pm->sel), i - 1, "length")
+                   && (uintptr_t)*(char **)av[i] >> 32 && nbuf < 4) {
+            /* a buffer whose length follows it, not a C string: showPackedGlyphs:length:... gives glyph bytes, zeros
+               among them (copied up to the first zero, Scrivener's editor drew its text as the wrong glyphs) */
+            uint64_t len = (uint64_t)rd_int(av[i + 1], g->a[i + 1]->s64, 0);
+            uint8_t *d = lo_alloc((uint32_t)len + 1, 1); memcpy(d, *(char **)av[i], len);
+            w[n] = A32(d); bufs[nbuf++] = d;
         } else to32(t, av[i], (uint8_t *)&w[n]);
         n += words32(t);
     }
@@ -515,6 +574,7 @@ static void closure_fn(ffi_cif *cif, void *ret, void **av, void *ud) {
         else if (rt->k == K_INT) { int64_t v = rd_int(&r, rt->s32, rt->sgn); if (rt->s32 == 4 && rt->s64 == 8 && (uint32_t)v == 0x7fffffff) v = INT64_MAX; memcpy(ret, &v, 8); }
         else { uint64_t z = 0; to64(rt, (uint8_t *)&r, (uint8_t *)&z); memcpy(ret, &z, 8); }
     }
+    while (nbuf) lo_free(bufs[--nbuf]);
     /* pointer arguments copied low: their contents go back */
     for (int i = 2, k = pm->stret32 + 2; i < g->n; k += words32(g->a[i]), i++) {
         tn *t = g->a[i];
@@ -577,8 +637,267 @@ static pmeth *make_method(Class cls, uint32_t name32, uint32_t types32, uint32_t
     return pm;
 }
 
+/* ---------------------------------------------------------------- the program's blocks, given to native code
+   A 32-bit block literal is {isa, flags, reserved, invoke, descriptor, captures...}; descriptor {reserved, size,
+   [copy, dispose], [signature]}. Given where a native method takes a block (@?), it is copied off the program's
+   stack with its own copy helper, then wrapped in a native block whose invoke is a closure: it converts the
+   arguments by the block's signature (the 32-bit one, its 64-bit view derived: integers are NSInteger-wide, a
+   float is a CGFloat) and calls the program's invoke. The wrapper is never freed (it lives as long as any native
+   holder may call it). */
+enum { BLK_NEEDS_FREE = 1 << 24, BLK_HAS_COPY_DISPOSE = 1 << 25, BLK_IS_GLOBAL = 1 << 28, BLK_HAS_SIGNATURE = 1 << 30 };
+/* The program's blocks and __block variables, moved off its stack as the blocks runtime does, in low memory.
+   A block (32-bit): {isa, flags, reserved, invoke, descriptor}, descriptor {reserved, size, [copy, dispose], ...}.
+   A __block variable: {isa, forwarding, flags, size, [keep, destroy], ...}. Flags keep a reference count (bits 1-15). */
+static uint32_t blk_copy32(uint32_t b32) {
+    if (!b32) return 0;
+    uint32_t *bl = P(b32), fl = bl[1];
+    if (fl & BLK_IS_GLOBAL) return b32;
+    if (fl & BLK_NEEDS_FREE) { if ((fl & 0xfffe) != 0xfffe) bl[1] = fl + 2; return b32; }
+    const uint32_t *d = P(bl[4]);
+    uint32_t size = d[1] < 20 ? 20 : d[1];
+    uint32_t *c = lo_alloc(size, 0); memcpy(c, bl, size);
+    c[1] = (fl & ~0xfffe) | BLK_NEEDS_FREE | 2;                  /* reference count 1 */
+    if (fl & BLK_HAS_COPY_DISPOSE) { uint32_t w2[2] = {A32(c), b32}; m32_call(d[2], w2, 2); }
+    return A32(c);
+}
+static void blk_release32(uint32_t b32) {
+    if (!b32) return;
+    uint32_t *bl = P(b32), fl = bl[1];
+    if (!(fl & BLK_NEEDS_FREE) || (fl & 0xfffe) == 0xfffe) return;
+    bl[1] = fl - 2;
+    if (((fl - 2) & 0xfffe) == 0) {
+        if (fl & BLK_HAS_COPY_DISPOSE) { const uint32_t *d = P(bl[4]); uint32_t w1[1] = {b32}; m32_call(d[3], w1, 1); }
+        lo_free(bl);
+    }
+}
+static uint32_t byref_copy32(uint32_t v32) {
+    uint32_t *v = P(v32), *f = P(v[1]);                          /* where the variable is now */
+    if (f[2] & BLK_NEEDS_FREE) { if ((f[2] & 0xfffe) != 0xfffe) f[2] += 2; return v[1]; }
+    uint32_t size = v[3] < 16 ? 16 : v[3];
+    uint32_t *c = lo_alloc(size, 0); memcpy(c, v, size);
+    c[1] = A32(c); c[2] = (v[2] & ~0xfffe) | BLK_NEEDS_FREE | 4; /* one for the stack, one for the block, as the runtime */
+    v[1] = A32(c);                                               /* the stack's copy forwards to it from now on */
+    if (v[2] & BLK_HAS_COPY_DISPOSE) { uint32_t w2[2] = {A32(c), v32}; m32_call(v[4], w2, 2); }
+    return A32(c);
+}
+static void byref_release32(uint32_t v32) {
+    uint32_t *v = P(((uint32_t *)P(v32))[1]), fl = v[2];
+    if (!(fl & BLK_NEEDS_FREE) || (fl & 0xfffe) == 0xfffe) return;
+    v[2] = fl - 2;
+    if (((fl - 2) & 0xfffe) == 0) {
+        if (fl & BLK_HAS_COPY_DISPOSE) { uint32_t w1[1] = {A32(v)}; m32_call(v[5], w1, 1); }
+        lo_free(v);
+    }
+}
+typedef struct { unsigned long reserved, size; } nblk_desc;
+typedef struct { void *isa; int32_t flags, reserved; void *invoke; nblk_desc *desc; uint32_t b32; sig *g; ffi_closure *cl; } nblk;
+static nblk_desc g_nblk_desc = {0, sizeof(nblk)};
+extern void *_NSConcreteGlobalBlock[];
+static int in_program(uint32_t a) {
+    for (const m32_mod *const *m = m32_modules; *m; m++) if (a >= (*m)->lo && a < (*m)->hi) return 1;
+    return 0;
+}
+static void enc64_of(const char *e32, char *out, size_t cap) {    /* digits dropped, widths of the 64-bit view */
+    size_t n = 0; int name = 0;
+    for (const char *p = e32; *p && n + 1 < cap; p++) {
+        char c = *p;
+        if (name) { out[n++] = c; if (c == '=') name = 0; continue; }
+        if (c == '{' || c == '(') { out[n++] = c; name = 1; continue; }
+        if (c == '"') { out[n++] = c; for (p++; *p && *p != '"' && n + 1 < cap; p++) out[n++] = *p; if (*p && n + 1 < cap) out[n++] = '"'; if (!*p) break; continue; }
+        if (c >= '0' && c <= '9') continue;
+        out[n++] = c == 'i' || c == 'l' ? 'q' : c == 'I' || c == 'L' ? 'Q' : c == 'f' ? 'd' : c;
+    }
+    out[n] = 0;
+}
+static void nblk_fn(ffi_cif *cif, void *ret, void **av, void *ud) {
+    nblk *b = ud; sig *g = b->g; uint32_t w[160]; int n = 0;
+    (void)cif;
+    w[n++] = b->b32;
+    for (int i = 1; i < g->n && n < 150; i++) { memset(&w[n], 0, 4 * words32(g->a[i])); to32(g->a[i], av[i], (uint8_t *)&w[n]); n += words32(g->a[i]); }
+    uint32_t invoke = ((uint32_t *)P(b->b32))[3];
+    if (g_trace) fprintf(stderr, "m32 objc: -> block %#x\n", b->b32);
+    tn *rt = g->ret;
+    if (rt->k == K_FLT) { long double r = m32_call_fp(invoke, w, n); wr_flt(ret, rt->s64, (double)r); return; }
+    uint64_t r = m32_call(invoke, w, n);
+    if (rt->k == K_V) return;
+    if (rt->k == K_INT) { int64_t v = rd_int(&r, rt->s32, rt->sgn); memcpy(ret, &v, 8); }
+    else { uint64_t z = 0; to64(rt, (uint8_t *)&r, (uint8_t *)&z); memcpy(ret, &z, 8); }
+}
+static id block_in(uint32_t b32) {
+    if (!b32) return nil;
+    uint64_t v; pthread_mutex_lock(&g_lock); int known = hget(&g_h2o, b32, &v); pthread_mutex_unlock(&g_lock);
+    if (known) return (id)(uintptr_t)v;
+    const uint32_t *bl = P(b32);
+    if (!in_program(bl[3]) || !bl[4]) return O(b32);                /* not a block of the program's */
+    const uint32_t *d = P(bl[4]); uint32_t fl = bl[1];
+    const char *e32 = (fl & BLK_HAS_SIGNATURE) ? (const char *)P(d[(fl & BLK_HAS_COPY_DISPOSE) ? 4 : 2]) : NULL;
+    if (!e32) { fprintf(stderr, "m32 objc: a block of the program (%#x) without a signature cannot be given to native code\n", b32); return nil; }
+    char e64[512]; enc64_of(e32, e64, sizeof e64);
+    char e32n[512]; size_t k = 0; for (const char *p = e32; *p && k + 1 < sizeof e32n; p++) if (!(*p >= '0' && *p <= '9')) e32n[k++] = *p; e32n[k] = 0;
+    sig *g = sig_parse(e64, 64, "", e32n);
+    if (!g || !g->n || (g->ret->k == K_ST && g->ret->s32 > 8)) { fprintf(stderr, "m32 objc: cannot take the block signature %s\n", e32); return nil; }
+    uint32_t keep = blk_copy32(b32);      /* off the program's stack: its own copy helper retains what it captured */
+    nblk *b = calloc(1, sizeof *b);
+    b->isa = _NSConcreteGlobalBlock; b->flags = BLK_IS_GLOBAL; b->desc = &g_nblk_desc; b->b32 = keep; b->g = g;
+    b->cl = ffi_closure_alloc(sizeof(ffi_closure), &b->invoke);
+    if (!b->cl || ffi_prep_closure_loc(b->cl, &g->cif, nblk_fn, b, b->invoke) != FFI_OK) { fprintf(stderr, "m32 objc: no closure for a block\n"); return nil; }
+    if (g_trace) fprintf(stderr, "m32 objc: block %#x (%s) given to native code as %p\n", b32, e32, (void *)b);
+    return (id)b;
+}
+
 /* ---------------------------------------------------------------- messages from the program */
 static uint32_t *g_nsapp;
+/* for (x in collection) over a native collection: -countByEnumeratingWithState:objects:count: fills a state of
+   pointers (NSFastEnumerationState {state, itemsPtr, mutationsPtr, extra[5]}, 32 bytes in the program's view, 64 in
+   the native one) that no generic conversion can carry. The native enumeration runs on a 64-bit state of its own,
+   kept for the program's state block; the program gets a low array of handles for the items (the native side may
+   hand back more than the program's buffer holds, from its own storage) and a low word for the mutation count. */
+typedef struct { NSFastEnumerationState ns; uint32_t items, nitems, mut; } fenum;
+/* +[NSBundle bundleForClass:] for a class of one of the program's own libraries (a framework inside the app): the
+   native answer is the main bundle (the class was made at run time), but the framework's nibs and images are in
+   its own bundle. The library names its place in its LC_ID_DYLIB (@executable_path/../Frameworks/X.framework/...). */
+static NSBundle *bundle_of(Class c) {
+    const pcls *pc = c ? pcls_of(class_isMetaClass(c) ? objc_getClass(class_getName(c)) : c) : NULL;
+    if (!pc) return nil;
+    for (const m32_mod *const *mp = m32_modules; *mp; mp++) {
+        const struct mach_header *h = P((*mp)->header);
+        if (!(*mp)->header || h->magic != MH_MAGIC || h->filetype != MH_DYLIB) continue;
+        const uint8_t *lc = (const uint8_t *)(h + 1); uint32_t slide = 0; int mine = 0; const char *id = NULL;
+        for (uint32_t i = 0; i < h->ncmds; i++) {
+            const struct segment_command *sg = (const void *)lc;
+            if (sg->cmd == LC_SEGMENT && !strncmp(sg->segname, "__TEXT", 16)) slide = (uint32_t)(*mp)->header - sg->vmaddr;
+            lc += sg->cmdsize;
+        }
+        lc = (const uint8_t *)(h + 1);
+        for (uint32_t i = 0; i < h->ncmds; i++) {
+            const struct load_command *l = (const void *)lc;
+            if (l->cmd == LC_SEGMENT) { const struct segment_command *sg = (const void *)lc; if (pc->c32 >= sg->vmaddr + slide && pc->c32 < sg->vmaddr + slide + sg->vmsize) mine = 1; }
+            if (l->cmd == LC_ID_DYLIB) id = (const char *)lc + ((const struct dylib_command *)lc)->dylib.name.offset;
+            lc += l->cmdsize;
+        }
+        if (!mine || !id) continue;
+        NSString *path = @(id);
+        if ([path hasPrefix:@"@executable_path/"]) path = [[NSBundle mainBundle].executablePath.stringByDeletingLastPathComponent stringByAppendingPathComponent:[path substringFromIndex:17]];
+        else if ([path hasPrefix:@"@loader_path/"] || [path hasPrefix:@"@rpath/"]) path = [[NSBundle mainBundle].privateFrameworksPath stringByAppendingPathComponent:[path substringFromIndex:[path rangeOfString:@"/"].location + 1]];
+        for (; path.length > 1; path = path.stringByDeletingLastPathComponent)
+            if ([path.pathExtension isEqualToString:@"framework"]) return [NSBundle bundleWithPath:path.stringByStandardizingPath];
+        return nil;
+    }
+    return nil;
+}
+/* ... and the same answer when AppKit asks natively: NSWindowController and NSViewController look for their nib in
+   the bundle of their owner's class (Scrivener's About panel lives in ScrAppKit.framework) */
+static NSBundle *(*g_bundle_for_class)(id, SEL, Class);
+static NSBundle *bundle_for_class(id self, SEL sel, Class c) { NSBundle *b = bundle_of(c); return b ? b : g_bundle_for_class(self, sel, c); }
+__attribute__((constructor)) static void hook_bundle_for_class(void) {
+    Method m = class_getClassMethod([NSBundle class], @selector(bundleForClass:));
+    if (m) g_bundle_for_class = (void *)method_setImplementation(m, (IMP)bundle_for_class);
+}
+/* NSInvocation's set/getArgument:atIndex: and set/getReturnValue: take a buffer of the value's own size: the
+   program's holds the 32-bit view, so it is converted by the type the invocation's signature gives (index -1: the
+   result) */
+static uint32_t inv_value(NSInvocation *inv, int idx, uint32_t p32, int set) {
+    NSMethodSignature *ms = inv.methodSignature;
+    if (idx >= (int)ms.numberOfArguments || !p32) return 0;
+    const char *t = idx < 0 ? ms.methodReturnType : [ms getArgumentTypeAtIndex:idx], *q = t;
+    NSUInteger size = 0; NSGetSizeAndAlignment(t, &size, NULL);
+    tn *x = parse(&q, 64, 0, "");
+    uint8_t buf[512] = {0};
+    if (size > sizeof buf) { fprintf(stderr, "m32 objc: an NSInvocation value of %lu bytes is not converted\n", (unsigned long)size); return 0; }
+    if (set) {
+        to64(x, P(p32), buf);
+        if (idx < 0) [inv setReturnValue:buf]; else [inv setArgument:buf atIndex:idx];
+    } else {
+        if (idx < 0) [inv getReturnValue:buf]; else [inv getArgument:buf atIndex:idx];
+        to32(x, buf, P(p32));
+    }
+    return 0;
+}
+static uint32_t fast_enum(id self, uint32_t st32, uint32_t buf32, uint32_t len) {
+    static NSMutableDictionary *states; static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
+    uint32_t *s = P(st32);
+    pthread_mutex_lock(&lk);
+    if (!states) states = [NSMutableDictionary new];
+    NSValue *v = states[@(st32)]; fenum *f = v.pointerValue;
+    if (!f) { f = calloc(1, sizeof *f); states[@(st32)] = [NSValue valueWithPointer:f]; }
+    pthread_mutex_unlock(&lk);
+    if (!s[0]) { memset(&f->ns, 0, sizeof f->ns); }                  /* a new enumeration */
+    if (!f->mut) f->mut = A32(lo_alloc(4, 1));
+    __unsafe_unretained id tmp[64]; NSUInteger cap = len < 64 ? len : 64;
+    NSUInteger n = cap ? [self countByEnumeratingWithState:&f->ns objects:tmp count:cap] : 0;
+    if (n > f->nitems) { if (f->items) lo_free(P(f->items)); f->items = A32(lo_alloc(4 * (uint32_t)n, 1)); f->nitems = (uint32_t)n; }
+    for (NSUInteger i = 0; i < n; i++) ((uint32_t *)P(f->items))[i] = H(f->ns.itemsPtr[i]);
+    *(uint32_t *)P(f->mut) = f->ns.mutationsPtr ? (uint32_t)*f->ns.mutationsPtr : 0;
+    s[0] = n ? 1 : 0; s[1] = f->items; s[2] = f->mut;
+    (void)buf32;
+    return (uint32_t)n;
+}
+// With M32_TRACE, print the text a modal window shows, so a dialog can be read without a screenshot.
+static void dump_view(NSView *v, int depth) {
+    if (depth > 12) return;
+    NSString *t = nil;
+    if ([v isKindOfClass:[NSButton class]]) t = [(NSButton *)v title];
+    else if ([v isKindOfClass:[NSTextField class]]) t = [(NSTextField *)v stringValue];
+    else if ([v isKindOfClass:[NSTextView class]]) t = [[(NSTextView *)v textStorage] string];
+    if (t.length) fprintf(stderr, "m32 objc:   %*s%s: %s\n", depth * 2, "", class_getName([v class]), t.UTF8String);
+    for (NSView *s in v.subviews) dump_view(s, depth + 1);
+}
+static void dump_window(id w) {
+    if (![w isKindOfClass:[NSWindow class]]) return;
+    NSWindow *win = w;
+    fprintf(stderr, "m32 objc: modal window \"%s\" %.0fx%.0f\n", win.title.UTF8String, win.frame.size.width, win.frame.size.height);
+    dump_view(win.contentView, 1);
+}
+
+/* the native method itself, run on the thread's own stack (m32_native_stack): an exception is caught here, before
+   it would cross back to the program's stack */
+typedef struct { sig *g; void *fn; uint8_t *rv; void **av; int last; const uint32_t *w; Class look; SEL sel; id caught; } ncall;
+static void native_call(void *p) {
+    ncall *c = p; sig *g = c->g;
+    vargs *xp = NULL;       /* 12 KB: on the heap, and only for a variadic call, as this runs nested many deep */
+    @try {
+        if (g->var_kind) {
+            vargs *x = xp = calloc(1, sizeof *xp);
+            for (int i = 0; i < c->last; i++) va_add(x, g->a[i]->ft, 0), memcpy(&x->store[i], c->av[i], 8);
+            if (g->var_kind == 1 && c->last > 2) { id f; memcpy(&f, c->av[c->last - 1], 8); if (f) va_format(x, [f UTF8String], c->w); }
+            else if (g->var_kind == 2) {      /* objects until nil; the native list always ends with one */
+                for (int k = 0; c->w[k] && x->n < VA_MAX - 1; k++) va_add(x, &ffi_type_pointer, (uint64_t)(uintptr_t)O(c->w[k]));
+                va_add(x, &ffi_type_pointer, 0);
+            }
+            else if (g->var_kind == 3) {        /* after the first color: a location (a CGFloat, promoted to double) and a color, until nil */
+                for (int k = 0; x->n < VA_MAX - 3; ) {
+                    uint64_t d; memcpy(&d, &c->w[k], 8); va_add(x, &ffi_type_double, d); k += 2;
+                    id o = O(c->w[k]); va_add(x, &ffi_type_pointer, (uint64_t)(uintptr_t)o); if (!c->w[k]) break; k++;
+                }
+            }
+            ffi_cif cif;
+            if (ffi_prep_cif_var(&cif, FFI_DEFAULT_ABI, c->last, x->n, g->ret->ft, x->t) == FFI_OK) ffi_call(&cif, FFI_FN(c->fn), c->rv, x->v);
+        } else ffi_call(&g->cif, FFI_FN(c->fn), c->rv, c->av);
+    } @catch (id e) {
+        if (m32_try_top) c->caught = e;      /* the program catches it: thrown into its @try once msg_send is done */
+        else {
+            BOOL ex = [e isKindOfClass:[NSException class]];
+            fprintf(stderr, "m32 objc: -[%s %s] raised %s: %s; the program gets 0\n", class_getName(c->look), sel_getName(c->sel),
+                    ex ? [[e name] UTF8String] : object_getClassName(e), ex ? [[e reason] UTF8String] : "");
+        }
+        memset(c->rv, 0, 64);
+    }
+    free(xp);
+}
+
+/* -[WebFrame loadRequest:] of a local .webarchive: WebKit no longer opens web archives by URL in a WebView
+   ("Frame load interrupted"), but still does by -loadArchive:. Scrivener shows imported web pages this way. */
+static int web_archive_load(id frame, id req) {
+    static Class wf, wa;
+    if (!wf) { wf = NSClassFromString(@"WebFrame"); wa = NSClassFromString(@"WebArchive"); }
+    if (!wf || !wa || ![frame isKindOfClass:wf] || ![req isKindOfClass:[NSURLRequest class]]) return 0;
+    NSURL *u = [(NSURLRequest *)req URL];
+    if (!u.isFileURL || [u.pathExtension caseInsensitiveCompare:@"webarchive"] != NSOrderedSame) return 0;
+    NSData *d = [NSData dataWithContentsOfURL:u]; if (!d) return 0;
+    id arc = [[wa alloc] performSelector:@selector(initWithData:) withObject:d]; if (!arc) return 0;
+    [frame performSelector:@selector(loadArchive:) withObject:arc]; [arc release];
+    return 1;
+}
 static uint64_t msg_send(uint32_t *a, int stret, int super_) {
     uint8_t *retp = NULL;
     if (stret) { retp = P(a[0]); a++; }
@@ -601,8 +920,17 @@ static uint64_t msg_send(uint32_t *a, int stret, int super_) {
         if (stret) w[n++] = A32(retp);
         w[n++] = self32; w[n++] = s32;
         for (int i = 0; i < nw && n < 160; i++) w[n++] = a[2 + i];
-        if (pm->fpret) return ret_double((double)m32_call_fp(pm->imp32, w, n));
-        return m32_call(pm->imp32, w, n);
+        if (pm->fpret) return ret_double((double)m32_call_fp_in(pm->imp32, w, n, 1));
+        return m32_call_in(pm->imp32, w, n, 1);
+    }
+    if (sel == @selector(countByEnumeratingWithState:objects:count:)) return fast_enum(self, a[2], a[3], a[4]);
+    if (sel == @selector(bundleForClass:) && self == (id)[NSBundle class]) { NSBundle *b = bundle_of(O(a[2])); if (b) return H(b); }
+    if (sel == @selector(loadRequest:) && !super_ && web_archive_load(self, O(a[2]))) return 0;
+    if (!super_ && [self isKindOfClass:[NSInvocation class]]) {     /* argument and result buffers hold values of the native size */
+        if (sel == @selector(setArgument:atIndex:)) return inv_value(self, (int32_t)a[3], a[2], 1);
+        if (sel == @selector(getArgument:atIndex:)) return inv_value(self, (int32_t)a[3], a[2], 0);
+        if (sel == @selector(setReturnValue:))      return inv_value(self, -1, a[2], 1);
+        if (sel == @selector(getReturnValue:))      return inv_value(self, -1, a[2], 0);
     }
     sig *g = native_sig(look, sel, self);
     if (!g) {
@@ -618,7 +946,7 @@ static uint64_t msg_send(uint32_t *a, int stret, int super_) {
     for (int i = 2; i < last; i++) {
         tn *t = g->a[i]; void *dst = t->s64 <= 32 ? (void *)st[i] : (nb < 64 ? big[nb++] : st[i]);
         memset(dst, 0, t->s64 <= 32 ? 32 : 64);
-        if (t->k == K_PTR && t->pt && needs_conv(t->pt) && *w && nback < 16) {   /* an out (or in/out) pointer */
+        if (t->k == K_PTR && t->pt && needs_conv(t->pt) && *w && nback < 16 && !is_token(*w)) {   /* an out (or in/out) pointer; a token goes back as its native pointer */
             void *tmp = calloc(1, t->pt->s64 + 8);
             g_quiet = 1; to64(t->pt, P(*w), tmp); g_quiet = 0;
             back[nback].i = i; back[nback].lo = P(*w); back[nback].tmp = tmp; nback++;
@@ -628,22 +956,16 @@ static uint64_t msg_send(uint32_t *a, int stret, int super_) {
     }
     void *fn = super_ ? (g->ret->k == K_ST && g->ret->s64 > 16 ? (void *)objc_msgSendSuper_stret : (void *)objc_msgSendSuper)
                       : (g->ret->k == K_ST && g->ret->s64 > 16 ? (void *)objc_msgSend_stret : (void *)objc_msgSend);
-    uint8_t rv[64] = {0};
+    uint8_t rv[64] = {0}; id caught = nil;
     if (g_trace) fprintf(stderr, "m32 objc: %c[%s %s]\n", class_isMetaClass(look) ? '+' : '-', class_getName(look), sel_getName(sel));
-    @try {
-        if (g->var_kind) {
-            vargs x = {0};
-            for (int i = 0; i < last; i++) va_add(&x, g->a[i]->ft, 0), memcpy(&x.store[i], av[i], 8);
-            if (g->var_kind == 1 && last > 2) { id f; memcpy(&f, av[last - 1], 8); if (f) va_format(&x, [f UTF8String], w); }
-            else if (g->var_kind == 2) { for (int k = 0; k < 60; k++) { id o = O(w[k]); va_add(&x, &ffi_type_pointer, (uint64_t)(uintptr_t)o); if (!w[k]) break; } }
-            ffi_cif cif;
-            if (ffi_prep_cif_var(&cif, FFI_DEFAULT_ABI, last, x.n, g->ret->ft, x.t) == FFI_OK) ffi_call(&cif, FFI_FN(fn), rv, x.v);
-        } else ffi_call(&g->cif, FFI_FN(fn), rv, av);
-    } @catch (NSException *e) {
-        fprintf(stderr, "m32 objc: -[%s %s] raised %s: %s; the program gets 0\n", class_getName(look), sel_getName(sel), e.name.UTF8String, e.reason.UTF8String);
-        memset(rv, 0, sizeof rv);
+    if (g_trace && last > 2 && (sel == @selector(runModalForWindow:) || sel == @selector(beginSheet:modalForWindow:modalDelegate:didEndSelector:contextInfo:))) {
+        id w0; memcpy(&w0, av[2], 8); dump_window(w0);
     }
+    ncall c = {g, fn, rv, av, last, w, look, sel, nil};
+    m32_native_stack(native_call, &c);
+    caught = c.caught;
     for (int k = 0; k < nback; k++) { to32(g->a[back[k].i]->pt, back[k].tmp, back[k].lo); free(back[k].tmp); }
+    if (caught) deliver(H(caught));
     if (g_nsapp && !*g_nsapp && NSApp) *g_nsapp = H(NSApp);
     tn *rt = g->ret;
     switch (rt->k) {
@@ -656,6 +978,18 @@ static uint64_t msg_send(uint32_t *a, int stret, int super_) {
         if (!strcmp(sel_getName(sel), "bytes") || !strcmp(sel_getName(sel), "mutableBytes")) {   /* NSData's bytes: a low copy */
             void *p; memcpy(&p, rv, 8); if (!p || !((uint64_t)(uintptr_t)p >> 32)) return (uint32_t)(uintptr_t)p;
             NSUInteger len = [(NSData *)self length]; return low_copy(p, len ? len : 1);
+        }
+        if (!strncmp(sel_getName(sel), "rectArrayFor", 12) && g->n > 2) {
+            /* NSLayoutManager's rectArrayFor...Range:...rectCount:: its own array of NSRects (valid until the next
+               call), copied low as the program's float rects (Scrivener's line numbering ruler read it) */
+            NSRect *r; memcpy(&r, rv, 8); if (!r || !((uint64_t)(uintptr_t)r >> 32)) return (uint32_t)(uintptr_t)r;
+            const uint32_t *cw = a + 2; for (int i = 2; i < g->n - 1; i++) cw += words32(g->a[i]);
+            uint32_t n = *cw ? *(uint32_t *)P(*cw) : 0;
+            static float *low; static uint32_t cap;
+            if (n > cap) { if (low) lo_free(low); cap = n + 16; low = lo_alloc(cap * 16, 1); }
+            if (!low) { low = lo_alloc(16 * 16, 1); cap = 16; }
+            for (uint32_t i = 0; i < n; i++) { low[4 * i] = r[i].origin.x; low[4 * i + 1] = r[i].origin.y; low[4 * i + 2] = r[i].size.width; low[4 * i + 3] = r[i].size.height; }
+            return A32(low);
         }
         /* fall through */
     default: { uint64_t r = 0; to32(rt, rv, (uint8_t *)&r); return r; }
@@ -676,12 +1010,74 @@ MAC(sel_isEqual)        { return a[0] == a[1]; }
 MAC(class_getName)      { Class c = (Class)O(a[0]); return c ? A32(lo_strdup(class_getName(c))) : 0; }
 MAC(object_getClass)    { id o = O(a[0]); return o ? H(object_getClass(o)) : 0; }
 MAC(object_getClassName){ id o = O(a[0]); return A32(lo_strdup(o ? object_getClassName(o) : "nil")); }
+/* Method swizzling (class_getInstanceMethod, method_exchangeImplementations, ...): a Method and an IMP the program
+   gets are stand-ins (m32_ph) for the native ones, which it only hands back to these functions. A program method is
+   already a native one (an ffi closure, see closure_fn), so swapping it with a framework method needs nothing more.
+   An IMP the program made itself (a function of its own) gets a closure like a program method's, typed by the
+   native method it joins or replaces, else by the encoding given (one method_getTypeEncoding returned: native). */
+static IMP imp_of(uint32_t h, Class cls, SEL s, const char *types) {
+    void *p = m32_hp(h);
+    int prog = 0;                /* the program's code, by the original address range of one of its images */
+    for (const m32_mod *const *m = m32_modules; *m; m++) if (h >= (*m)->lo && h < (*m)->hi) prog = 1;
+    if (!p || !prog) return (IMP)p;      /* a native IMP (some, like our closures, live in low memory) */
+    Method nm = cls ? class_getInstanceMethod(cls, s) : NULL;
+    const char *t64 = nm ? method_getTypeEncoding(nm) : types;
+    sig *g = t64 ? sig_parse(t64, 64, sel_getName(s), NULL) : NULL;
+    if (!g) { fprintf(stderr, "m32 objc: no types for the program's function %#x as %s\n", h, sel_getName(s)); return NULL; }
+    pmeth *pm = calloc(1, sizeof *pm);
+    pm->imp32 = h; pm->sel = s; pm->sel32 = sel32(s); pm->g = g; pm->cls = cls ? class_getName(cls) : "?";
+    pm->stret32 = g->ret->k == K_ST && !(g->ret->s32 == 1 || g->ret->s32 == 2 || g->ret->s32 == 4 || g->ret->s32 == 8);
+    pm->fpret = g->ret->k == K_FLT;
+    pm->cl = ffi_closure_alloc(sizeof(ffi_closure), &pm->code);
+    if (!pm->cl || ffi_prep_closure_loc(pm->cl, &g->cif, closure_fn, pm, pm->code) != FFI_OK) { fprintf(stderr, "m32 objc: no closure for %s\n", sel_getName(s)); return NULL; }
+    hput(&g_imps, (uint64_t)(uintptr_t)pm->code, (uint64_t)(uintptr_t)pm);
+    return (IMP)pm->code;
+}
+#define CLS(h) ((Class)O(h))
+static const char *native_types(Class c, SEL s, const char *given) { Method m = c ? class_getInstanceMethod(c, s) : NULL; return m ? method_getTypeEncoding(m) : given; }
+#define METH(h) ((Method)m32_hp(h))
+MAC(class_getInstanceMethod) { return m32_ph(class_getInstanceMethod(CLS(a[0]), sel64(a[1]))); }
+MAC(class_getClassMethod)    { return m32_ph(class_getClassMethod(CLS(a[0]), sel64(a[1]))); }
+MAC(class_getMethodImplementation) { return m32_ph((void *)class_getMethodImplementation(CLS(a[0]), sel64(a[1]))); }
+MAC(method_getImplementation) { return m32_ph((void *)method_getImplementation(METH(a[0]))); }
+MAC(method_getTypeEncoding)   { const char *e = method_getTypeEncoding(METH(a[0])); return e ? A32(lo_strdup(e)) : 0; }
+MAC(method_getName)           { return sel32(method_getName(METH(a[0]))); }
+MAC(method_exchangeImplementations) { method_exchangeImplementations(METH(a[0]), METH(a[1])); return 0; }
+MAC(method_setImplementation) { Method m = METH(a[0]); IMP i = imp_of(a[1], NULL, method_getName(m), method_getTypeEncoding(m)); return i ? m32_ph((void *)method_setImplementation(METH(a[0]), i)) : 0; }
+MAC(class_addMethod)     { IMP i = imp_of(a[2], CLS(a[0]), sel64(a[1]), S(3)); return i ? class_addMethod(CLS(a[0]), sel64(a[1]), i, native_types(CLS(a[0]), sel64(a[1]), S(3))) : 0; }
+MAC(class_replaceMethod) { IMP i = imp_of(a[2], CLS(a[0]), sel64(a[1]), S(3)); return i ? m32_ph((void *)class_replaceMethod(CLS(a[0]), sel64(a[1]), i, native_types(CLS(a[0]), sel64(a[1]), S(3)))) : 0; }
 MAC(class_respondsToSelector) { return class_respondsToSelector((Class)O(a[0]), sel64(a[1])); }
 MAC(NSClassFromString)  { return H(NSClassFromString(O(a[0]))); }
 MAC(NSStringFromClass)  { return H(NSStringFromClass((Class)O(a[0]))); }
 MAC(NSSelectorFromString) { return sel32(NSSelectorFromString(O(a[0]))); }
 MAC(NSStringFromSelector) { return H(NSStringFromSelector(sel64(a[0]))); }
-MAC(objc_exception_throw) { @throw O(a[0]); }
+/* ---------------------------------------------------------------- Objective-C exceptions
+   A 32-bit program's @try is setjmp-based (the old runtime's):
+       objc_exception_try_enter(&d); if (!_setjmp(d.buf)) { body; objc_exception_try_exit(&d); }
+       else { id e = objc_exception_extract(&d); if (objc_exception_match(cls, e)) ... else objc_exception_throw(e); }
+   d is struct { int buf[18]; void *pointers[4]; }: pointers[0] holds the exception, pointers[1] the enclosing @try.
+   The innermost @try of the current level is m32_try_top (core.c); _setjmp is glue.s's pe2_setjmp32. */
+extern __thread jmp_buf *m32_cross;
+extern void m32_guest_longjmp(uint32_t buf, uint8_t *teb) __attribute__((noreturn));
+static void deliver(uint32_t exc) {      /* into the innermost @try of this level */
+    uint32_t *d = P(m32_try_top);
+    d[18] = exc; m32_try_top = d[19];
+    m32_guest_longjmp(A32(d), pe2_teb);
+}
+void __attribute__((noreturn)) m32_throw_c(uint32_t exc) {         /* glue32.s: objc_exception_throw */
+    id e = O(exc);
+    if (g_trace) fprintf(stderr, "m32 objc: the program throws %s: %s\n", object_getClassName(e), [e respondsToSelector:@selector(reason)] ? [[e reason] UTF8String] : "");
+    if (m32_try_top) deliver(exc);
+    if (m32_cross) { m32_cross_exc = exc; _longjmp(*m32_cross, 1); }
+    m32_fatal("uncaught exception %s: %s", object_getClassName(e), [e respondsToSelector:@selector(reason)] ? [[e reason] UTF8String] : "");
+}
+void m32_native_throw(uint32_t exc) { @throw O(exc); }
+MAC(objc_exception_try_enter) { uint32_t *d = P(a[0]); d[18] = 0; d[19] = m32_try_top; m32_try_top = a[0]; return 0; }
+MAC(objc_exception_try_exit)  { m32_try_top = ((uint32_t *)P(a[0]))[19]; return 0; }
+MAC(objc_exception_extract)   { return ((uint32_t *)P(a[0]))[18]; }
+MAC(objc_exception_match)     { Class c = (Class)O(a[0]); id e = O(a[1]); return c && e && [e isKindOfClass:c]; }
+MAC(objc_sync_enter)          { return (uint32_t)objc_sync_enter(O(a[0])); }
+MAC(objc_sync_exit)           { return (uint32_t)objc_sync_exit(O(a[0])); }
 MAC(NSLog)              { NSString *s = O(m32_fmt_string(a[0], a + 1)); NSLog(@"%@", s); return 0; }
 MAC(NSLogv)             { NSString *s = O(m32_fmt_string(a[0], P(a[1]))); NSLog(@"%@", s); return 0; }
 
@@ -742,7 +1138,7 @@ static id kvc_get(id self, SEL _cmd, NSString *key) {
 
 /* ---------------------------------------------------------------- loading the program's Objective-C */
 typedef struct { uint32_t addr, size; } span;
-typedef struct { span mrefs, crefs, minfo, cfstr, imeth, cmeth, cimeth, ccmeth; } objc_img;
+typedef struct { span mrefs, crefs, minfo, cfstr, imeth, cmeth, cimeth, ccmeth, proto; } objc_img;
 static objc_img g_img[16]; static int g_nimg;
 
 static void read_img(const m32_mod *m, objc_img *o) {
@@ -771,6 +1167,7 @@ static void read_img(const m32_mod *m, objc_img *o) {
                     else if (!strncmp(s->sectname, "__cls_meth", 16)) o->cmeth = sp;
                     else if (!strncmp(s->sectname, "__cat_inst_meth", 16)) o->cimeth = sp;
                     else if (!strncmp(s->sectname, "__cat_cls_meth", 16)) o->ccmeth = sp;
+                    else if (!strncmp(s->sectname, "__protocol", 16)) o->proto = sp;
                 } else if (!strncmp(s->sectname, "__cfstring", 16)) o->cfstr = sp;
             }
         }
@@ -798,9 +1195,40 @@ static void add_methods(const objc_img *o, Class cls, uint32_t ml, int meta, con
     }
 }
 typedef struct { const objc_img *o; uint32_t c32; int done; } pend;
+/* An old-runtime protocol { isa, name, protocol_list, instance_methods, class_methods }: the native protocol of that
+   name, or a new one that adopts the same protocols. Its address is its handle, so @protocol(X) in the program and
+   -conformsToProtocol: reach the native one. No method descriptions: their types are the 32-bit ones. */
+static Protocol *proto_in(uint32_t p32, int depth) {
+    if (!p32 || depth > 32) return nil;
+    uint64_t v; if (hget(&g_h2o, p32, &v)) return (__bridge Protocol *)(void *)(uintptr_t)v;
+    uint32_t *pr = P(p32); const char *name = pr[1] ? (const char *)P(pr[1]) : NULL;
+    if (!name || !*name) return nil;
+    Protocol *n = objc_getProtocol(name);
+    if (!n) {
+        Protocol *a = objc_allocateProtocol(name);
+        if (a) {
+            for (uint32_t l = pr[2]; l; l = *(uint32_t *)P(l)) {        /* protocol_list { next, count, list[] } */
+                uint32_t *pl = P(l);
+                for (uint32_t k = 0; k < pl[1] && k < 256; k++) { Protocol *q = proto_in(pl[2 + k], depth + 1); if (q) protocol_addProtocol(a, q); }
+            }
+            objc_registerProtocol(a); n = a;
+        } else n = objc_getProtocol(name);         /* made meanwhile under the same name */
+    }
+    if (n) map_pair(p32, (id)n);
+    return n;
+}
+static void adopt_protocols(Class cls, uint32_t list) {
+    for (uint32_t l = list; l; l = *(uint32_t *)P(l)) {
+        uint32_t *pl = P(l);
+        for (uint32_t k = 0; k < pl[1] && k < 256; k++) { Protocol *q = proto_in(pl[2 + k], 0); if (q) class_addProtocol(cls, q); }
+    }
+}
 
 void m32_objc_init(void) {
     pthread_once(&g_once, lock_init);
+    /* classes of frameworks that are gone, in the program's nibs: decoded as their nearest standing ancestor so the
+       rest of the nib still loads (the program's messages to them that NSView lacks get 0) */
+    [NSKeyedUnarchiver setClass:[NSView class] forClassName:@"QTMovieView"];
     for (const m32_mod *const *m = m32_modules; *m && g_nimg < 16; m++) read_img(*m, &g_img[g_nimg++]);
     /* 1. selectors: every message reference and method name becomes the one value for its name */
     for (int i = 0; i < g_nimg; i++) {
@@ -818,6 +1246,9 @@ void m32_objc_init(void) {
             if (s) map_pair(a, (id)s);
         }
     }
+    /* protocols: every one the images define, so @protocol(X) is the native protocol */
+    for (int i = 0; i < g_nimg; i++)
+        for (uint32_t a = g_img[i].proto.addr; a + 20 <= g_img[i].proto.addr + g_img[i].proto.size; a += 20) proto_in(a, 0);
     /* 3. classes, superclasses first (a superclass may be native, or another class of the program) */
     pend pd[4096]; int np = 0;
     struct { const objc_img *o; uint32_t cat; } cats[2048]; int ncat = 0;
@@ -882,6 +1313,7 @@ void m32_objc_init(void) {
             mc[1] = sup ? cls_handle(object_getClass((id)sup)) : 0;
             uint32_t load_imp = 0;
             add_methods(pd[i].o, cls, c[7], 0, name, NULL);
+            adopt_protocols(cls, c[9]);
             add_methods(pd[i].o, meta, mc[7], 1, name, &load_imp);
             if (c[6]) {              /* instance variables live in the handle block: outlets arrive through KVC */
                 class_addMethod(cls, @selector(setValue:forUndefinedKey:), (IMP)kvc_set, "v@:@@");
@@ -898,6 +1330,7 @@ void m32_objc_init(void) {
         if (!cls) { fprintf(stderr, "m32 objc: category %s on missing class %s skipped\n", (const char *)P(ca[0]), cn); continue; }
         uint32_t load_imp = 0;
         add_methods(cats[k].o, cls, ca[2], 0, cn, NULL);
+        adopt_protocols(cls, ca[4]);
         add_methods(cats[k].o, object_getClass((id)cls), ca[3], 1, cn, &load_imp);
         if (load_imp && nload < 512) { loads[nload].imp = load_imp; loads[nload].cls = cls_handle(cls); nload++; }
         TR("category %s(%s)\n", cn, (const char *)P(ca[0]));
@@ -941,6 +1374,25 @@ static int is_data_addr(void *p) {
     }
     return 0;
 }
+/* Whether a framework constant's value is an Objective-C object: nil, a tagged pointer, or memory whose isa names a
+   class the runtime knows. A plain value (an integer like NSUnderlineByWordMask, a double) is none of these; taken
+   for an object, it was read through as a pointer at start-up and the program crashed (Scrivener 2). */
+static const void **g_known; static size_t g_nknown; static pthread_once_t g_known_once = PTHREAD_ONCE_INIT;
+static int ptr_cmp(const void *a, const void *b) { uintptr_t x = *(const uintptr_t *)a, y = *(const uintptr_t *)b; return x < y ? -1 : x > y; }
+static void known_init(void) {
+    unsigned n = 0; Class *l = objc_copyClassList(&n);
+    g_known = malloc(sizeof *g_known * 2 * (n ? n : 1));
+    for (unsigned i = 0; i < n; i++) { g_known[g_nknown++] = (__bridge const void *)l[i]; g_known[g_nknown++] = (__bridge const void *)object_getClass((id)l[i]); }
+    free(l); qsort(g_known, g_nknown, sizeof *g_known, ptr_cmp);
+}
+static int is_object(void *o) {
+    if (!o || ((uintptr_t)o & 1) || (intptr_t)o < 0) return 1;   /* nil, or a tagged pointer */
+    uintptr_t isa = 0; vm_size_t got = 0;
+    if (vm_read_overwrite(mach_task_self(), (vm_address_t)o, sizeof isa, (vm_address_t)&isa, &got) != KERN_SUCCESS || got != sizeof isa) return 0;
+    isa &= 0x00007ffffffffff8ull;                                /* x86_64 ISA_MASK: a non-pointer isa keeps its class here */
+    pthread_once(&g_known_once, known_init);
+    return bsearch(&isa, g_known, g_nknown, sizeof *g_known, ptr_cmp) != NULL;
+}
 uint32_t m32_objc_data(const char *name) {
     const char *n = name[0] == '_' ? name + 1 : name;
     pthread_once(&g_once, lock_init);
@@ -953,8 +1405,82 @@ uint32_t m32_objc_data(const char *name) {
     if (!strncmp(n, "kHIView", 7) && strstr(n, "ID")) { uint32_t *v = lo_alloc(16, 1); memcpy(v, p, 8); return A32(v); }   /* an HIViewID {signature, id}, as it is */
     if (strstr(n, "VersionNumber")) { double *d = lo_alloc(16, 1); *d = *(double *)p; return A32(d); }
     if (strstr(n, "Zero")) return A32(lo_alloc(32, 1));     /* NSZeroRect, NSZeroPoint, NSZeroSize */
-    uint32_t *v = lo_alloc(16, 1); *v = H(*(id *)p);         /* the rest are objects (strings, mostly) */
+    /* structs of CGFloats: the program's CGFloat is a float (CATransform3DIdentity, CGRectNull, CGRectInfinite) */
+    int nf = !strcmp(n, "CATransform3DIdentity") ? 16 : !strncmp(n, "CGRect", 6) ? 4 : 0;
+    if (nf) { float *f = lo_alloc(64, 1); for (int i = 0; i < nf; i++) f[i] = (float)((const double *)p)[i]; return A32(f); }
+    uint32_t *v = lo_alloc(16, 1);
+    if (!is_object(*(void **)p)) { memcpy(v, p, 8); return A32(v); }   /* a plain value (NSUnderlineByWordMask, a double): as it is */
+    *v = H(*(id *)p);                                        /* the rest are objects (strings, mostly) */
     return A32(v);
 }
 /* a callbacks table passed by its 32-bit address: the native table it stands for, or NULL */
 void *m32_callbacks(uint32_t a) { if (!a) return NULL; uint32_t *v = P(a); if (v[7] != 0x6d333262) return NULL; void *p; memcpy(&p, v, 8); return p; }
+
+/* ---------------------------------------------------------------- property accessors and old-runtime helpers
+   The program's instance variables live in its handle block (the 32-bit object), so an offset the compiler gives
+   is into P(self). Object slots hold handles. */
+MAC(objc_getProperty) {     /* (self, _cmd, offset, atomic): retained and autoreleased, as the runtime does */
+    uint32_t v = *(uint32_t *)((uint8_t *)P(a[0]) + (int32_t)a[2]);
+    id o = O(v); if (o) [[o retain] autorelease];
+    return v;
+}
+MAC(objc_setProperty) {     /* (self, _cmd, offset, value, atomic, shouldCopy: 1 copy, 2 mutableCopy) */
+    uint32_t *slot = (uint32_t *)((uint8_t *)P(a[0]) + (int32_t)a[2]);
+    id nv = O(a[3]), old = O(*slot); uint8_t cp = a[5] & 0xff;
+    if (old == nv && !cp) return 0;
+    nv = cp == 2 ? [nv mutableCopy] : cp ? [nv copy] : [nv retain];
+    *slot = H(nv); [old release];
+    return 0;
+}
+MAC(objc_copyStruct)          { memmove(P(a[0]), P(a[1]), a[2]); return 0; }      /* (dest, src, size, atomic, hasStrong) */
+MAC(objc_assign_global)       { *(uint32_t *)P(a[1]) = a[0]; return a[0]; }       /* garbage-collection write barriers: plain stores */
+MAC(objc_assign_ivar)         { *(uint32_t *)((uint8_t *)P(a[1]) + (int32_t)a[2]) = a[0]; return a[0]; }
+MAC(objc_enumerationMutation) { m32_fatal("a collection was changed while the program enumerated it (%s)", object_getClassName(O(a[0]))); }
+/* The program's own blocks: helpers the compiler emits to copy and dispose of a captured variable, when a block
+   is copied. An object is retained and released; another block, or a __block variable, is moved off the stack too
+   (a completion handler that captured a block outlived the stack it was on: Scrivener jumped to 0). */
+enum { BF_OBJECT = 3, BF_BLOCK = 7, BF_BYREF = 8, BF_WEAK = 16, BF_HELPER = 128 };
+MAC(_Block_object_assign) {     /* (void *dst, const void *src, flags) */
+    uint32_t f = a[2] & ~BF_HELPER, src = a[1], *dst = P(a[0]);
+    if (f & BF_BYREF) *dst = src ? ((a[2] & BF_HELPER) ? ((uint32_t *)P(src))[1] : byref_copy32(src)) : 0;
+    else if (f == BF_BLOCK) *dst = (a[2] & BF_HELPER) ? src : blk_copy32(src);
+    else { *dst = src; if (f == BF_OBJECT && !(a[2] & BF_HELPER)) { id o = O(src); if (o) [o retain]; } }
+    return 0;
+}
+MAC(_Block_object_dispose) {    /* (const void *object, flags) */
+    uint32_t f = a[1] & ~BF_HELPER;
+    if (a[1] & BF_HELPER) return 0;
+    if (f & BF_BYREF) { if (a[0]) byref_release32(a[0]); }
+    else if (f == BF_BLOCK) blk_release32(a[0]);
+    else if (f == BF_OBJECT) { id o = O(a[0]); if (o) [o release]; }
+    return 0;
+}
+MAC(_Block_copy)    { return blk_copy32(a[0]); }
+MAC(_Block_release) { blk_release32(a[0]); return 0; }
+
+/* ---------------------------------------------------------------- Foundation and AppKit functions */
+MAC(NSAccessibilityUnignoredChildren)   { return H(NSAccessibilityUnignoredChildren(O(a[0]))); }
+MAC(NSAccessibilityUnignoredAncestor)   { return H(NSAccessibilityUnignoredAncestor(O(a[0]))); }
+MAC(NSAccessibilityUnignoredDescendant) { return H(NSAccessibilityUnignoredDescendant(O(a[0]))); }
+MAC(NSAccessibilityRoleDescription)     { return H(NSAccessibilityRoleDescription(O(a[0]), O(a[1]))); }
+MAC(NSAccessibilityRoleDescriptionForUIElement) { return H(NSAccessibilityRoleDescriptionForUIElement(O(a[0]))); }
+MAC(NSHomeDirectory)      { return H(NSHomeDirectory()); }
+MAC(NSTemporaryDirectory) { return H(NSTemporaryDirectory()); }
+MAC(NSFullUserName)       { return H(NSFullUserName()); }
+MAC(NSSearchPathForDirectoriesInDomains) { return H(NSSearchPathForDirectoriesInDomains((NSSearchPathDirectory)a[0], (NSSearchPathDomainMask)a[1], a[2] & 0xff)); }
+MAC(NSStringFromPoint) { float x, y; memcpy(&x, a, 4); memcpy(&y, a + 1, 4); return H(NSStringFromPoint(NSMakePoint(x, y))); }
+MAC(NSStringFromRange) { return H(NSStringFromRange(NSMakeRange(a[0], a[1]))); }
+MAC(NSRangeFromString) { NSRange r = NSRangeFromString(O(a[0])); return (uint32_t)r.location | (uint64_t)(uint32_t)r.length << 32; }
+MAC(NSDefaultMallocZone) { return 0; }                 /* zones are gone: every zone is the default one */
+MAC(NSZoneMalloc)        { return A32(lo_alloc(a[1] ? a[1] : 1, 0)); }
+MAC(NSZoneFree)          { if (a[1]) lo_free(P(a[1])); return 0; }
+MAC(NSDisableScreenUpdates) { return 0; }             /* deprecated no-ops on current macOS */
+MAC(NSEnableScreenUpdates)  { return 0; }
+MAC(NSSetFocusRingStyle)    { NSSetFocusRingStyle((NSFocusRingPlacement)a[0]); return 0; }
+MAC(NSPerformService)       { return NSPerformService(O(a[0]), O(a[1])); }
+MAC(NSBeginAlertSheet) {    /* (title, default, alternate, other, docWindow, delegate, didEndSel, didDismissSel, contextInfo, format, ...) */
+    NSString *msg = a[9] ? O(m32_fmt_string(a[9], a + 10)) : nil;
+    NSBeginAlertSheet(O(a[0]), O(a[1]), O(a[2]), O(a[3]), O(a[4]), O(a[5]), a[6] ? sel64(a[6]) : NULL, a[7] ? sel64(a[7]) : NULL,
+                      P(a[8]), @"%@", msg ?: @"");
+    return 0;
+}

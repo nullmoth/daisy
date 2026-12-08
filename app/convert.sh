@@ -222,6 +222,9 @@ if [ -d "$MA/Contents/MacOS" ]; then
     cp "$B/o/program" "$B/$n.app/Contents/MacOS/$n"
     if [ "$kind" = app ]; then       # a Cocoa or Carbon app: its own Info.plist (document types, main nib) and resources
         cp -R "$MA/Contents/Resources/." "$B/$n.app/Contents/Resources/" 2>/dev/null; cp "$MA/Contents/Info.plist" "$B/$n.app/Contents/Info.plist"
+        # the frameworks inside the app: their code is rewritten into the program, but their nibs and images are
+        # found in their own bundles (+[NSBundle bundleForClass:] answers with the framework)
+        [ -d "$MA/Contents/Frameworks" ] && cp -R "$MA/Contents/Frameworks" "$B/$n.app/Contents/" 2>/dev/null
         plutil -convert xml1 "$B/$n.app/Contents/Info.plist" 2>/dev/null
         for kv in "CFBundleExecutable string $n" "LSMinimumSystemVersion string 13.0"; do set -- $kv
             /usr/libexec/PlistBuddy -c "Set :$1 $3" "$B/$n.app/Contents/Info.plist" >/dev/null 2>&1 || /usr/libexec/PlistBuddy -c "Add :$1 $2 $3" "$B/$n.app/Contents/Info.plist" >/dev/null 2>&1
