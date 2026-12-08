@@ -27,8 +27,12 @@
 #include <ffi/ffi.h>
 #include <dlfcn.h>
 #include <mach-o/loader.h>
+#include <mach/mach.h>
 #include <pthread.h>
+#include <setjmp.h>
+#include <objc/objc-sync.h>
 #include "m32.h"
+static void deliver(uint32_t exc) __attribute__((noreturn));   /* an exception into the program's innermost @try */
 
 static pthread_mutex_t g_lock;
 static int g_trace;
@@ -601,8 +605,8 @@ static uint64_t msg_send(uint32_t *a, int stret, int super_) {
         if (stret) w[n++] = A32(retp);
         w[n++] = self32; w[n++] = s32;
         for (int i = 0; i < nw && n < 160; i++) w[n++] = a[2 + i];
-        if (pm->fpret) return ret_double((double)m32_call_fp(pm->imp32, w, n));
-        return m32_call(pm->imp32, w, n);
+        if (pm->fpret) return ret_double((double)m32_call_fp_in(pm->imp32, w, n, 1));
+        return m32_call_in(pm->imp32, w, n, 1);
     }
     sig *g = native_sig(look, sel, self);
     if (!g) {
@@ -628,7 +632,7 @@ static uint64_t msg_send(uint32_t *a, int stret, int super_) {
     }
     void *fn = super_ ? (g->ret->k == K_ST && g->ret->s64 > 16 ? (void *)objc_msgSendSuper_stret : (void *)objc_msgSendSuper)
                       : (g->ret->k == K_ST && g->ret->s64 > 16 ? (void *)objc_msgSend_stret : (void *)objc_msgSend);
-    uint8_t rv[64] = {0};
+    uint8_t rv[64] = {0}; id caught = nil;
     if (g_trace) fprintf(stderr, "m32 objc: %c[%s %s]\n", class_isMetaClass(look) ? '+' : '-', class_getName(look), sel_getName(sel));
     @try {
         if (g->var_kind) {
@@ -639,11 +643,17 @@ static uint64_t msg_send(uint32_t *a, int stret, int super_) {
             ffi_cif cif;
             if (ffi_prep_cif_var(&cif, FFI_DEFAULT_ABI, last, x.n, g->ret->ft, x.t) == FFI_OK) ffi_call(&cif, FFI_FN(fn), rv, x.v);
         } else ffi_call(&g->cif, FFI_FN(fn), rv, av);
-    } @catch (NSException *e) {
-        fprintf(stderr, "m32 objc: -[%s %s] raised %s: %s; the program gets 0\n", class_getName(look), sel_getName(sel), e.name.UTF8String, e.reason.UTF8String);
+    } @catch (id e) {
+        if (m32_try_top) caught = e;      /* the program catches it: thrown into its @try once this frame is done */
+        else {
+            BOOL ex = [e isKindOfClass:[NSException class]];
+            fprintf(stderr, "m32 objc: -[%s %s] raised %s: %s; the program gets 0\n", class_getName(look), sel_getName(sel),
+                    ex ? [[e name] UTF8String] : object_getClassName(e), ex ? [[e reason] UTF8String] : "");
+        }
         memset(rv, 0, sizeof rv);
     }
     for (int k = 0; k < nback; k++) { to32(g->a[back[k].i]->pt, back[k].tmp, back[k].lo); free(back[k].tmp); }
+    if (caught) deliver(H(caught));
     if (g_nsapp && !*g_nsapp && NSApp) *g_nsapp = H(NSApp);
     tn *rt = g->ret;
     switch (rt->k) {
@@ -681,7 +691,33 @@ MAC(NSClassFromString)  { return H(NSClassFromString(O(a[0]))); }
 MAC(NSStringFromClass)  { return H(NSStringFromClass((Class)O(a[0]))); }
 MAC(NSSelectorFromString) { return sel32(NSSelectorFromString(O(a[0]))); }
 MAC(NSStringFromSelector) { return H(NSStringFromSelector(sel64(a[0]))); }
-MAC(objc_exception_throw) { @throw O(a[0]); }
+/* ---------------------------------------------------------------- Objective-C exceptions
+   A 32-bit program's @try is setjmp-based (the old runtime's):
+       objc_exception_try_enter(&d); if (!_setjmp(d.buf)) { body; objc_exception_try_exit(&d); }
+       else { id e = objc_exception_extract(&d); if (objc_exception_match(cls, e)) ... else objc_exception_throw(e); }
+   d is struct { int buf[18]; void *pointers[4]; }: pointers[0] holds the exception, pointers[1] the enclosing @try.
+   The innermost @try of the current level is m32_try_top (core.c); _setjmp is glue.s's pe2_setjmp32. */
+extern __thread jmp_buf *m32_cross;
+extern void m32_guest_longjmp(uint32_t buf, uint8_t *teb) __attribute__((noreturn));
+static void deliver(uint32_t exc) {      /* into the innermost @try of this level */
+    uint32_t *d = P(m32_try_top);
+    d[18] = exc; m32_try_top = d[19];
+    m32_guest_longjmp(A32(d), pe2_teb);
+}
+void __attribute__((noreturn)) m32_throw_c(uint32_t exc) {         /* glue32.s: objc_exception_throw */
+    id e = O(exc);
+    if (g_trace) fprintf(stderr, "m32 objc: the program throws %s: %s\n", object_getClassName(e), [e respondsToSelector:@selector(reason)] ? [[e reason] UTF8String] : "");
+    if (m32_try_top) deliver(exc);
+    if (m32_cross) { m32_cross_exc = exc; _longjmp(*m32_cross, 1); }
+    m32_fatal("uncaught exception %s: %s", object_getClassName(e), [e respondsToSelector:@selector(reason)] ? [[e reason] UTF8String] : "");
+}
+void m32_native_throw(uint32_t exc) { @throw O(exc); }
+MAC(objc_exception_try_enter) { uint32_t *d = P(a[0]); d[18] = 0; d[19] = m32_try_top; m32_try_top = a[0]; return 0; }
+MAC(objc_exception_try_exit)  { m32_try_top = ((uint32_t *)P(a[0]))[19]; return 0; }
+MAC(objc_exception_extract)   { return ((uint32_t *)P(a[0]))[18]; }
+MAC(objc_exception_match)     { Class c = (Class)O(a[0]); id e = O(a[1]); return c && e && [e isKindOfClass:c]; }
+MAC(objc_sync_enter)          { return (uint32_t)objc_sync_enter(O(a[0])); }
+MAC(objc_sync_exit)           { return (uint32_t)objc_sync_exit(O(a[0])); }
 MAC(NSLog)              { NSString *s = O(m32_fmt_string(a[0], a + 1)); NSLog(@"%@", s); return 0; }
 MAC(NSLogv)             { NSString *s = O(m32_fmt_string(a[0], P(a[1]))); NSLog(@"%@", s); return 0; }
 
@@ -941,6 +977,25 @@ static int is_data_addr(void *p) {
     }
     return 0;
 }
+/* Whether a framework constant's value is an Objective-C object: nil, a tagged pointer, or memory whose isa names a
+   class the runtime knows. A plain value (an integer like NSUnderlineByWordMask, a double) is none of these; taken
+   for an object, it was read through as a pointer at start-up and the program crashed (Scrivener 2). */
+static const void **g_known; static size_t g_nknown; static pthread_once_t g_known_once = PTHREAD_ONCE_INIT;
+static int ptr_cmp(const void *a, const void *b) { uintptr_t x = *(const uintptr_t *)a, y = *(const uintptr_t *)b; return x < y ? -1 : x > y; }
+static void known_init(void) {
+    unsigned n = 0; Class *l = objc_copyClassList(&n);
+    g_known = malloc(sizeof *g_known * 2 * (n ? n : 1));
+    for (unsigned i = 0; i < n; i++) { g_known[g_nknown++] = (__bridge const void *)l[i]; g_known[g_nknown++] = (__bridge const void *)object_getClass((id)l[i]); }
+    free(l); qsort(g_known, g_nknown, sizeof *g_known, ptr_cmp);
+}
+static int is_object(void *o) {
+    if (!o || ((uintptr_t)o & 1) || (intptr_t)o < 0) return 1;   /* nil, or a tagged pointer */
+    uintptr_t isa = 0; vm_size_t got = 0;
+    if (vm_read_overwrite(mach_task_self(), (vm_address_t)o, sizeof isa, (vm_address_t)&isa, &got) != KERN_SUCCESS || got != sizeof isa) return 0;
+    isa &= 0x00007ffffffffff8ull;                                /* x86_64 ISA_MASK: a non-pointer isa keeps its class here */
+    pthread_once(&g_known_once, known_init);
+    return bsearch(&isa, g_known, g_nknown, sizeof *g_known, ptr_cmp) != NULL;
+}
 uint32_t m32_objc_data(const char *name) {
     const char *n = name[0] == '_' ? name + 1 : name;
     pthread_once(&g_once, lock_init);
@@ -953,7 +1008,12 @@ uint32_t m32_objc_data(const char *name) {
     if (!strncmp(n, "kHIView", 7) && strstr(n, "ID")) { uint32_t *v = lo_alloc(16, 1); memcpy(v, p, 8); return A32(v); }   /* an HIViewID {signature, id}, as it is */
     if (strstr(n, "VersionNumber")) { double *d = lo_alloc(16, 1); *d = *(double *)p; return A32(d); }
     if (strstr(n, "Zero")) return A32(lo_alloc(32, 1));     /* NSZeroRect, NSZeroPoint, NSZeroSize */
-    uint32_t *v = lo_alloc(16, 1); *v = H(*(id *)p);         /* the rest are objects (strings, mostly) */
+    /* structs of CGFloats: the program's CGFloat is a float (CATransform3DIdentity, CGRectNull, CGRectInfinite) */
+    int nf = !strcmp(n, "CATransform3DIdentity") ? 16 : !strncmp(n, "CGRect", 6) ? 4 : 0;
+    if (nf) { float *f = lo_alloc(64, 1); for (int i = 0; i < nf; i++) f[i] = (float)((const double *)p)[i]; return A32(f); }
+    uint32_t *v = lo_alloc(16, 1);
+    if (!is_object(*(void **)p)) { memcpy(v, p, 8); return A32(v); }   /* a plain value (NSUnderlineByWordMask, a double): as it is */
+    *v = H(*(id *)p);                                        /* the rest are objects (strings, mostly) */
     return A32(v);
 }
 /* a callbacks table passed by its 32-bit address: the native table it stands for, or NULL */

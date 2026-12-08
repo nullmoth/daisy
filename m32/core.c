@@ -8,6 +8,7 @@
 #include <mach-o/ldsyms.h>
 #include <mach-o/dyld.h>
 #include <pthread.h>
+#include <setjmp.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,7 +33,19 @@ void pe2_missing_c(uint32_t idx) { m32_fatal("the program called %s, which is no
 void m32_bad_target(uint32_t a) { m32_fatal("jump to %#x, which is not code this program was rewritten with", a); }
 
 /* a function the program imports: the address of its entry stub (below 4 GB, so it fits a 32-bit pointer slot) */
+/* Imports that cannot be natives: they save or restore the program's own registers and return address, which the
+   bridge hides (runtime/glue.s, m32/glue32.s). The Mac jmp_buf (72 bytes) holds glue.s's 40-byte layout. */
+extern void pe2_setjmp32(void), pe2_longjmp32(void), m32_throw32(void);
+static uint32_t glue_addr(const char *sym) {
+    static const struct { const char *name; void (*fn)(void); } t[] = {
+        {"_setjmp", pe2_setjmp32}, {"__setjmp", pe2_setjmp32}, {"_sigsetjmp", pe2_setjmp32},
+        {"_longjmp", pe2_longjmp32}, {"__longjmp", pe2_longjmp32}, {"_siglongjmp", pe2_longjmp32},
+        {"_objc_exception_throw", m32_throw32}, {0, 0}};
+    for (int i = 0; t[i].name; i++) if (!strcmp(sym, t[i].name)) return (uint32_t)(uintptr_t)t[i].fn;
+    return 0;
+}
 static uint32_t native_addr(const char *sym) {
+    uint32_t g = glue_addr(sym); if (g) return g;
     char n[128]; snprintf(n, sizeof n, "%s", sym[0] == '_' ? sym + 1 : sym);
     char *v = strchr(n, '$'); if (v) *v = 0;                 /* name$UNIX2003 and the like: a variant of the same function */
     if (strstr(sym, "$INODE64")) {                            /* except the 64-bit file number variant: its structures differ */
@@ -68,6 +81,7 @@ static int is_data(const char *s) {
 }
 
 static int have_native(const char *sym) {
+    if (glue_addr(sym)) return 1;
     char n[128]; snprintf(n, sizeof n, "%s", sym[0] == '_' ? sym + 1 : sym);
     char *v = strchr(n, '$'); if (v) *v = 0;
     for (uint32_t i = 0; i < g_nnat; i++) if (!strcmp(g_nat[i].name, n)) return 1;
@@ -88,6 +102,10 @@ typedef struct { uint64_t target, ecx; } fixres;
 /* the glue looks an indirect branch up here first ((orig << 32) | new, by orig >> 2); a Mac program fills nothing in,
    so every lookup misses and asks pe2_fix_target. It must exist: glue.s refers to it (the link failed without it). */
 uint64_t pe2_fixcache[65536] __attribute__((aligned(64)));
+/* glue.s's _pe2_guestify calls this. Only a Windows module that carries its own DWARF unwinder is rewritten to call
+   _pe2_guestify (pe2mac/rewrite.py unw_hooks); a Mac program unwinds through the native libunwind, so there is nothing
+   to do here. It must exist all the same: since DAISY 1.2 every 32-bit Mac app failed to link without it. */
+void pe2_guestify_c(uint32_t esp) { (void)esp; }
 fixres pe2_fix_target(uint32_t orig, uint64_t from) {
     uint64_t t = m32_code(orig);
     if (!t) { fprintf(stderr, "m32: indirect branch to %#x (from %#llx), which has no rewritten code\n", orig, (unsigned long long)from); fflush(stderr); _exit(73); }
@@ -105,14 +123,42 @@ uint32_t m32_call_top(uint32_t n) {
     top -= (16 - (4 * n) % 16) % 16;                                /* the stack is 16-byte aligned where the arguments end */
     return top;
 }
-uint64_t m32_call(uint32_t orig, const uint32_t *args, uint32_t n) {
-    uint32_t top = m32_call_top(n);
-    return pe2_call_game(m32_code(orig), args, n, top, 0, (uint64_t)(uintptr_t)pe2_teb);
+/* Objective-C exceptions of the program (objc.m): each call into program code from native code is a level of its
+   own. The program's @try blocks (m32_try_top) are those of the current level; a throw that none of them catches
+   comes back here (m32_cross) and goes on as a native exception from the native caller, whose own handlers (AppKit's,
+   or msg_send's for the level below) take it. A program method called directly by another (msg_send) stays in its
+   caller's level: only program code and DAISY's own frames lie between them, and a jump past those loses nothing. */
+__thread uint32_t m32_try_top;
+__thread jmp_buf *m32_cross;
+__thread uint32_t m32_cross_exc;
+typedef struct { uint32_t try_top, chain; jmp_buf *cross; } level;
+static void level_enter(level *l, jmp_buf *jb) {
+    l->try_top = m32_try_top; l->cross = m32_cross; l->chain = *(uint32_t *)(pe2_teb + 0x1000);
+    m32_try_top = 0; m32_cross = jb;
 }
-long double m32_call_fp(uint32_t orig, const uint32_t *args, uint32_t n) {
-    uint32_t top = m32_call_top(n);
-    return m32_call_game_fp(m32_code(orig), args, n, top, 0, (uint64_t)(uintptr_t)pe2_teb);
+static void level_leave(const level *l) { m32_try_top = l->try_top; m32_cross = l->cross; }
+static void __attribute__((noreturn)) level_throw(const level *l) {
+    *(uint32_t *)(pe2_teb + 0x1000) = l->chain;    /* the call chain entry of the abandoned call into program code */
+    level_leave(l); m32_native_throw(m32_cross_exc);
 }
+uint64_t m32_call_in(uint32_t orig, const uint32_t *args, uint32_t n, int same_level) {
+    uint32_t top = m32_call_top(n);
+    if (same_level) return pe2_call_game(m32_code(orig), args, n, top, 0, (uint64_t)(uintptr_t)pe2_teb);
+    jmp_buf jb; level l; level_enter(&l, &jb);
+    if (_setjmp(jb)) level_throw(&l);
+    uint64_t r = pe2_call_game(m32_code(orig), args, n, top, 0, (uint64_t)(uintptr_t)pe2_teb);
+    level_leave(&l); return r;
+}
+long double m32_call_fp_in(uint32_t orig, const uint32_t *args, uint32_t n, int same_level) {
+    uint32_t top = m32_call_top(n);
+    if (same_level) return m32_call_game_fp(m32_code(orig), args, n, top, 0, (uint64_t)(uintptr_t)pe2_teb);
+    jmp_buf jb; level l; level_enter(&l, &jb);
+    if (_setjmp(jb)) level_throw(&l);
+    long double r = m32_call_game_fp(m32_code(orig), args, n, top, 0, (uint64_t)(uintptr_t)pe2_teb);
+    level_leave(&l); return r;
+}
+uint64_t m32_call(uint32_t orig, const uint32_t *args, uint32_t n) { return m32_call_in(orig, args, n, 0); }
+long double m32_call_fp(uint32_t orig, const uint32_t *args, uint32_t n) { return m32_call_fp_in(orig, args, n, 0); }
 uint8_t *m32_new_thread_block(uint32_t stack_size) {
     uint32_t stack = pages_alloc(stack_size), teb = pages_alloc(TEB_SIZE);
     if (!stack || !teb) m32_fatal("out of low memory for a thread");

@@ -24,6 +24,12 @@ uint32_t m32_data(const char *name, uint32_t size);                 /* the low-m
 uint8_t *m32_new_thread_block(uint32_t stack_size);
 void     m32_libc_init(void);
 long double m32_call_fp(uint32_t orig, const uint32_t *args, uint32_t n);   /* call program code that returns a float (x87) */
+uint64_t m32_call_in(uint32_t orig, const uint32_t *args, uint32_t n, int same_level);      /* same_level: program to program (msg_send) */
+long double m32_call_fp_in(uint32_t orig, const uint32_t *args, uint32_t n, int same_level);
+/* Objective-C exceptions (objc.m, core.c): the program's innermost @try block on this thread (its 32-bit
+   objc_exception_data), and the way out of the current level for a throw that none catches */
+extern __thread uint32_t m32_try_top, m32_cross_exc;
+void m32_native_throw(uint32_t exc) __attribute__((noreturn));      /* the program's exception, thrown on as a native one */
 uint32_t m32_call_top(uint32_t nargs);                              /* where a call into program code puts its arguments */
 /* Objective-C (objc.m): the program's classes live in the 64-bit runtime; ids it sees are 32-bit handles */
 void     m32_objc_init(void);                                       /* after binding: selectors, classes, strings of every image */

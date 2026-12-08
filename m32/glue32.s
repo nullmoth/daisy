@@ -34,3 +34,32 @@ _m32_indirect:
 .globl _m32_call_game_fp
 _m32_call_game_fp:
     jmp _pe2_call_game
+
+# objc_exception_throw called by rewritten code: [esp] is its return address, [esp+4] the exception (a handle). It
+# never returns: m32_throw_c jumps into the program's innermost @try (m32_guest_longjmp) or out of this level.
+.globl _m32_throw32
+_m32_throw32:
+    mov edi, dword ptr [esp + 4]
+    and rsp, -16
+    call _m32_throw_c
+    ud2
+
+# void m32_guest_longjmp(uint32_t buf, uint8_t *teb), from native code running on the program's stack: the program's
+# _setjmp(buf) returns 1, as runtime/glue.s's _pe2_longjmp32 makes it, with r15 (the thread block) set again. The
+# native frames below the program's are dropped.
+.globl _m32_guest_longjmp
+_m32_guest_longjmp:
+    mov r15, rsi
+    mov r11d, edi
+    mov eax, 1
+    mov ebp, dword ptr [r11d]
+    mov ebx, dword ptr [r11d + 4]
+    mov edi, dword ptr [r11d + 8]
+    mov esi, dword ptr [r11d + 12]
+    mov r10d, dword ptr [r11d + 16]
+    mov r11d, dword ptr [r11d + 20]
+    lea esp, [r10d + 4]
+    cmp r11d, 0xa0000000
+    jae 1f
+    call _pe2_fix_r11
+1:  jmp r11
