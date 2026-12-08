@@ -27,6 +27,7 @@
 #include <ffi/ffi.h>
 #include <dlfcn.h>
 #include <mach-o/loader.h>
+#include <mach/mach.h>
 #include <pthread.h>
 #include "m32.h"
 
@@ -941,6 +942,25 @@ static int is_data_addr(void *p) {
     }
     return 0;
 }
+/* Whether a framework constant's value is an Objective-C object: nil, a tagged pointer, or memory whose isa names a
+   class the runtime knows. A plain value (an integer like NSUnderlineByWordMask, a double) is none of these; taken
+   for an object, it was read through as a pointer at start-up and the program crashed (Scrivener 2). */
+static const void **g_known; static size_t g_nknown; static pthread_once_t g_known_once = PTHREAD_ONCE_INIT;
+static int ptr_cmp(const void *a, const void *b) { uintptr_t x = *(const uintptr_t *)a, y = *(const uintptr_t *)b; return x < y ? -1 : x > y; }
+static void known_init(void) {
+    unsigned n = 0; Class *l = objc_copyClassList(&n);
+    g_known = malloc(sizeof *g_known * 2 * (n ? n : 1));
+    for (unsigned i = 0; i < n; i++) { g_known[g_nknown++] = (__bridge const void *)l[i]; g_known[g_nknown++] = (__bridge const void *)object_getClass((id)l[i]); }
+    free(l); qsort(g_known, g_nknown, sizeof *g_known, ptr_cmp);
+}
+static int is_object(void *o) {
+    if (!o || ((uintptr_t)o & 1) || (intptr_t)o < 0) return 1;   /* nil, or a tagged pointer */
+    uintptr_t isa = 0; vm_size_t got = 0;
+    if (vm_read_overwrite(mach_task_self(), (vm_address_t)o, sizeof isa, (vm_address_t)&isa, &got) != KERN_SUCCESS || got != sizeof isa) return 0;
+    isa &= 0x00007ffffffffff8ull;                                /* x86_64 ISA_MASK: a non-pointer isa keeps its class here */
+    pthread_once(&g_known_once, known_init);
+    return bsearch(&isa, g_known, g_nknown, sizeof *g_known, ptr_cmp) != NULL;
+}
 uint32_t m32_objc_data(const char *name) {
     const char *n = name[0] == '_' ? name + 1 : name;
     pthread_once(&g_once, lock_init);
@@ -953,7 +973,12 @@ uint32_t m32_objc_data(const char *name) {
     if (!strncmp(n, "kHIView", 7) && strstr(n, "ID")) { uint32_t *v = lo_alloc(16, 1); memcpy(v, p, 8); return A32(v); }   /* an HIViewID {signature, id}, as it is */
     if (strstr(n, "VersionNumber")) { double *d = lo_alloc(16, 1); *d = *(double *)p; return A32(d); }
     if (strstr(n, "Zero")) return A32(lo_alloc(32, 1));     /* NSZeroRect, NSZeroPoint, NSZeroSize */
-    uint32_t *v = lo_alloc(16, 1); *v = H(*(id *)p);         /* the rest are objects (strings, mostly) */
+    /* structs of CGFloats: the program's CGFloat is a float (CATransform3DIdentity, CGRectNull, CGRectInfinite) */
+    int nf = !strcmp(n, "CATransform3DIdentity") ? 16 : !strncmp(n, "CGRect", 6) ? 4 : 0;
+    if (nf) { float *f = lo_alloc(64, 1); for (int i = 0; i < nf; i++) f[i] = (float)((const double *)p)[i]; return A32(f); }
+    uint32_t *v = lo_alloc(16, 1);
+    if (!is_object(*(void **)p)) { memcpy(v, p, 8); return A32(v); }   /* a plain value (NSUnderlineByWordMask, a double): as it is */
+    *v = H(*(id *)p);                                        /* the rest are objects (strings, mostly) */
     return A32(v);
 }
 /* a callbacks table passed by its 32-bit address: the native table it stands for, or NULL */

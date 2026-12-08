@@ -88,6 +88,10 @@ typedef struct { uint64_t target, ecx; } fixres;
 /* the glue looks an indirect branch up here first ((orig << 32) | new, by orig >> 2); a Mac program fills nothing in,
    so every lookup misses and asks pe2_fix_target. It must exist: glue.s refers to it (the link failed without it). */
 uint64_t pe2_fixcache[65536] __attribute__((aligned(64)));
+/* glue.s's _pe2_guestify calls this. Only a Windows module that carries its own DWARF unwinder is rewritten to call
+   _pe2_guestify (pe2mac/rewrite.py unw_hooks); a Mac program unwinds through the native libunwind, so there is nothing
+   to do here. It must exist all the same: since DAISY 1.2 every 32-bit Mac app failed to link without it. */
+void pe2_guestify_c(uint32_t esp) { (void)esp; }
 fixres pe2_fix_target(uint32_t orig, uint64_t from) {
     uint64_t t = m32_code(orig);
     if (!t) { fprintf(stderr, "m32: indirect branch to %#x (from %#llx), which has no rewritten code\n", orig, (unsigned long long)from); fflush(stderr); _exit(73); }
