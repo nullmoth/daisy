@@ -40,6 +40,7 @@ typedef struct dsbuf {
     uint16_t channels, bits; uint32_t freq, base_freq;
     int32_t volume, pan;
     int playing, looping, primary;
+    int isfloat;                                 /* 32-bit samples are IEEE float (format tag 3, or the extensible form of it) */
     double pos;                                  /* read cursor in bytes (fractional for resampling) */
     float p3[3], minDist, maxDist; uint32_t mode3d;
     notify_t *notes; uint32_t nnotes;
@@ -66,7 +67,13 @@ static float sample_at(dsbuf *b, uint32_t frame, int ch) {
     uint32_t bpf = b->channels * (b->bits / 8);
     uint32_t off = frame * bpf + (b->channels > 1 ? ch : 0) * (b->bits / 8);
     if (off + b->bits / 8 > b->size) return 0;
-    return b->bits == 16 ? *(int16_t *)(b->data + off) / 32768.0f : (b->data[off] - 128) / 128.0f;
+    const uint8_t *p = b->data + off;
+    switch (b->bits) {
+    case 16: return *(const int16_t *)p / 32768.0f;
+    case 24: return (int32_t)((uint32_t)p[0] << 8 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 24) / 2147483648.0f;
+    case 32: { if (b->isfloat) { float f; memcpy(&f, p, 4); return f; } int32_t v; memcpy(&v, p, 4); return v / 2147483648.0f; }
+    default: return (p[0] - 128) / 128.0f;
+    }
 }
 static void mix(float *out, uint32_t frames) {
     memset(out, 0, frames * 2 * sizeof(float));
@@ -116,6 +123,12 @@ static void mix(float *out, uint32_t frames) {
             if (passed) pe2_set_event_native(b->notes[k].event);
         }
     }
+    /* PE2_AUDIO_DUMP=<file>: the mix as it goes to the output, raw 32-bit float stereo at OUT_RATE (to check sound
+       without ears: `sox -r 48000 -e float -b 32 -c 2 file.raw out.wav`, or read it with a script) */
+    { static FILE *df; static int asked; if (!asked) { asked = 1; const char *e = getenv("PE2_AUDIO_DUMP"); if (e) df = fopen(e, "wb"); }
+      if (df) fwrite(out, sizeof(float), frames * 2, df); }
+    /* said once, when a buffer first puts sound in the mix: the log then tells "silent" from "nothing was played" */
+    { static int said; if (!said) for (uint32_t k = 0; k < frames * 2; k++) if (out[k] > 0.002f || out[k] < -0.002f) { said = 1; fprintf(stderr, "dsound: first sound mixed\n"); break; } }
     pthread_mutex_unlock(&g_mix);
     for (uint32_t i = 0; i < frames * 2; i++) out[i] = out[i] > 1 ? 1 : out[i] < -1 ? -1 : out[i];
 }
@@ -156,26 +169,32 @@ static uint32_t ds_create(gp pp) {
 }
 NATIVE_ORD(dsound, DirectSoundCreate, 1, 3) { return ds_create(a[1]); }
 NATIVE_ORD(dsound, DirectSoundCreate8, 11, 3) { return ds_create(a[1]); }
-NATIVE_ORD(dsound, DirectSoundEnumerateA, 2, 2) {
-    /* one device: the default output (NULL GUID) */
-    char *desc = lo_strdup("Primary Sound Driver"), *mod = lo_strdup("");
+/* Two entries, as Windows gives with one sound card: "Primary Sound Driver" with no GUID, then the device itself
+   with one. FMOD Ex counts only entries that have a GUID: given the first alone it found no driver, System::init
+   failed with FMOD_ERR_OUTPUT_INIT and the program played nothing. The callback stops the list by returning 0. */
+static const uint8_t DS_DEV_GUID[16] = {0x44, 0x41, 0x49, 0x53, 0x59, 0x00, 0x53, 0x4e, 0x80, 0x44, 0x6f, 0x75, 0x74, 0x70, 0x75, 0x74};
+static uint32_t ds_enum_call(uint32_t cb, uint32_t guid, uint32_t desc, uint32_t mod, uint32_t ctx) {
 #ifdef DAISY_W64
-    d9_callback4(a[0], 0, A32(desc), A32(mod), a[1]);
+    d9_callback4(cb, guid, desc, mod, ctx); return 1;
 #else
-    uint32_t args[4] = {0, A32(desc), A32(mod), a[1]};
-    pe2_callback(a[0], args, 4);
+    uint32_t args[4] = {guid, desc, mod, ctx};
+    return (uint32_t)pe2_callback(cb, args, 4);
 #endif
+}
+NATIVE_ORD(dsound, DirectSoundEnumerateA, 2, 2) {
+    char *desc = lo_strdup("Primary Sound Driver"), *mod = lo_strdup("");
+    if (!ds_enum_call(a[0], 0, A32(desc), A32(mod), a[1])) return DS_OK;
+    uint8_t *g = lo_alloc(16, 1); memcpy(g, DS_DEV_GUID, 16);
+    ds_enum_call(a[0], A32(g), A32(lo_strdup("Speakers")), A32(lo_strdup("{0.0.0.00000000}.{53494144-0059-4e53-8044-6f7574707574}")), a[1]);
     return DS_OK;
 }
 NATIVE_ORD(dsound, DirectSoundEnumerateW, 3, 2) {
-    static const uint16_t desc[] = {'P','r','i','m','a','r','y',' ','S','o','u','n','d',' ','D','r','i','v','e','r',0};
-    uint16_t *d = lo_alloc(sizeof desc, 1), *mod = lo_alloc(2, 1); memcpy(d, desc, sizeof desc);
-#ifdef DAISY_W64
-    d9_callback4(a[0], 0, A32(d), A32(mod), a[1]);
-#else
-    uint32_t args[4] = {0, A32(d), A32(mod), a[1]};
-    pe2_callback(a[0], args, 4);
-#endif
+    static const char *txt[3] = {"Primary Sound Driver", "Speakers", "{0.0.0.00000000}.{53494144-0059-4e53-8044-6f7574707574}"};
+    uint16_t *w[3], *none = lo_alloc(2, 1);
+    for (int i = 0; i < 3; i++) { size_t n = strlen(txt[i]); w[i] = lo_alloc(2 * n + 2, 1); for (size_t k = 0; k <= n; k++) w[i][k] = (uint8_t)txt[i][k]; }
+    if (!ds_enum_call(a[0], 0, A32(w[0]), A32(none), a[1])) return DS_OK;
+    uint8_t *g = lo_alloc(16, 1); memcpy(g, DS_DEV_GUID, 16);
+    ds_enum_call(a[0], A32(g), A32(w[1]), A32(w[2]), a[1]);
     return DS_OK;
 }
 NATIVE_ORD(dsound, DirectSoundCaptureCreate, 6, 3) { return 0x88780078u; }
@@ -200,7 +219,13 @@ COM(IDirectSound8, GetCaps, 2) {
 static dsbuf *buf_new(uint32_t flags, uint32_t size, const uint8_t *wfx) {
     dsbuf *b = calloc(1, sizeof *b);
     b->flags = flags; b->size = size; b->ref = 1; b->maxDist = 1e9f; b->minDist = 1.0f;
-    if (wfx) { b->channels = *(uint16_t *)(wfx + 2); b->base_freq = b->freq = *(uint32_t *)(wfx + 4); b->bits = *(uint16_t *)(wfx + 14); }
+    if (wfx) {
+        b->channels = *(uint16_t *)(wfx + 2); b->base_freq = b->freq = *(uint32_t *)(wfx + 4); b->bits = *(uint16_t *)(wfx + 14);
+        /* float samples: tag 3, or WAVE_FORMAT_EXTENSIBLE (0xfffe, 22 more bytes) whose sub-format starts with 3.
+           FMOD Ex opens its one output buffer as 32-bit; it was left out of the mix, so an FMOD game was silent. */
+        uint16_t tag = *(uint16_t *)wfx;
+        b->isfloat = tag == 3 || (tag == 0xfffe && *(uint16_t *)(wfx + 16) >= 22 && *(uint32_t *)(wfx + 24) == 3);
+    }
     if (size) b->data = SH_ALLOC(size);
     b->obj = wrap(vt_dsb, b);
     pthread_mutex_lock(&g_mix); b->next = g_bufs; g_bufs = b; pthread_mutex_unlock(&g_mix);
@@ -213,7 +238,7 @@ COM(IDirectSound8, CreateSoundBuffer, 4) {
     dsbuf *b = buf_new(flags, primary ? 0 : size, RDPTR(desc + 4) ? P(RDPTR(desc + 4)) : 0);
     b->primary = primary;
     if (primary) { b->channels = 2; b->bits = 16; b->freq = b->base_freq = OUT_RATE; }
-    if (!primary && (!b->channels || (b->bits != 8 && b->bits != 16))) fprintf(stderr, "dsound: buffer format %u ch %u bit not mixed\n", b->channels, b->bits);
+    if (!primary && (!b->channels || (b->bits != 8 && b->bits != 16 && b->bits != 24 && b->bits != 32))) fprintf(stderr, "dsound: buffer format %u ch %u bit not mixed\n", b->channels, b->bits);
     PUTOBJ(a[2], b->obj);
     return DS_OK;
 }
