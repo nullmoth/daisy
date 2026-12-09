@@ -120,7 +120,7 @@ aren't ours to. It finds each one through an environment variable:
 
 | Variable | What it points at |
 |---|---|
-| `DAISY_BUNDLE` | Standalone Python 3.12 builds for x86_64 and arm64 (`inst/cpython-3.12.*-macos-<cpu>-none`), capstone wheels for both (`wheels/`), and a universal `7z` |
+| `DAISY_BUNDLE` | Standalone Python 3.12 builds for x86_64 and arm64 (`inst/cpython-3.12.*-macos-<cpu>-none`), capstone wheels for both (`wheels/`), and the tools the app carries: a universal `7z`, MoltenVK, SDL2, YARA-X (`yr`) and its compiled rules, `zstd`, `upx` and vkd3d's `hlslc`, each with its licence |
 | `DAISY_SC` | The shader tools: `bin/conv12` and the other converters, the DirectX shader compiler, and Apple's Metal shader converter library (`lib/`) |
 | `DAISY_SYS` | Microsoft's redistributable Visual C++ runtime DLLs (`vcruntime140.dll`, `msvcp140.dll` and the rest), x64 |
 | `DAISY_SYS32` | The same DLLs for x86, from Microsoft's x86 redistributable |
@@ -135,7 +135,9 @@ DAISY_BUNDLE=/path/to/py DAISY_SC=/path/to/sc DAISY_SYS=/path/to/sys DAISY_SYS32
   bash app/build_app.sh ./build
 ```
 
-The app ends up at `build/DAISY.app`.
+The app ends up at `build/DAISY.app`. The build checks all of these first, along with `ld.lld` (`brew install lld`),
+and if any is missing it names every one and builds nothing. Add `--check-inputs` instead of `./build` to run only
+that check.
 
 While you're working on DAISY you don't need to build the app to convert something. The converter runs from the
 repository:
