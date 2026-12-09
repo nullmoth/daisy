@@ -48,16 +48,16 @@ button{font:inherit;cursor:pointer}.choose{margin-top:18px;border:0;border-radiu
 </main>
 <script>
 (()=>{const $=id=>document.getElementById(id);const drop=$('drop'),row=$('fileRow'),convert=$('convert'),prog=$('prog'),msg=$('msg');
-let state='checking',picked=false,doneShown=false,progs=[];   // checking | needtools | installing | ready | busy
+let state='checking',picked=false,doneShown=false,progs=[];   // checking | needtools | installing | broken | ready | busy
 const post=c=>window.webkit.messageHandlers.daisy.postMessage(c);
-const label={needtools:'Install Apple developer tools',installing:'Waiting for Apple developer tools…',checking:'Convert to Mac →',ready:'Convert to Mac →',busy:'Converting…'};
+const label={needtools:'Install Apple developer tools',installing:'Waiting for Apple developer tools…',broken:'DAISY is incomplete',checking:'Convert to Mac →',ready:'Convert to Mac →',busy:'Converting…'};
 function say(t,cls){msg.className='msg'+(cls?' '+cls:'');msg.style.display=t?'block':'none';msg.textContent=t||''}
-function paint(){const busy=state==='busy';convert.textContent=label[state];convert.disabled=busy||state==='checking'||state==='installing'||(state==='ready'&&!picked);drop.classList.toggle('busy',busy);$('progs').classList.toggle('busy',busy);$('remove').disabled=busy}
+function paint(){const busy=state==='busy';convert.textContent=label[state];convert.disabled=busy||state==='checking'||state==='installing'||state==='broken'||(state==='ready'&&!picked);drop.classList.toggle('busy',busy);$('progs').classList.toggle('busy',busy);$('remove').disabled=busy}
 // the game's programs, best first (DAISY's own pick first, so selecting it sends no override)
 function listProgs(list,sel){const box=$('progList');box.textContent='';list.forEach((c,i)=>{const l=document.createElement('label');l.className='prow';const r=document.createElement('input');r.type='radio';r.name='prog';r.checked=i===sel;r.onchange=()=>post({cmd:'exe',path:i?c.exe:''});const t=document.createElement('div'),n=document.createElement('div'),w=document.createElement('div');n.className='pn';n.textContent=c.exe;w.className='pw';w.textContent=c.why||'';t.append(n,w);l.append(r,t);box.appendChild(l)});$('progs').style.display='block'}
 function clear(){if(state==='busy')return;picked=false;progs=[];$('progs').style.display='none';row.style.display='none';prog.style.display='none';say('');$('dropTitle').textContent='Drop a program here';$('dropHint').textContent='A Windows or Linux program (.exe, folder, installer, archive, package), a Java .jar, an audio plug-in, or an old 32-bit Mac app';paint()}
 window.daisy={
- tools(ok){state=ok?'ready':(state==='installing'?'installing':'needtools');if(state==='needtools'){say('DAISY uses Apple’s free developer tools to build games. Install them once, then convert.');show(msg)}else if(ok&&!doneShown)say('');paint()},
+ tools(rc){const ok=rc===0;state=ok?'ready':rc!==1?'broken':(state==='installing'?'installing':'needtools');if(state==='needtools'){say('DAISY uses Apple’s free developer tools to build games. Install them once, then convert.');show(msg)}else if(state==='broken'){say('This copy of DAISY is incomplete: its own Python is missing or does not start. Download DAISY again or, if you built it, finish the build.','err');show(msg)}else if(ok&&!doneShown)say('');paint()},
  chosen(name,sz,kind){if(state==='busy')return;picked=true;doneShown=false;$('fileName').textContent=name;$('fileSize').textContent=sz;$('kind').textContent=kind;row.style.display='flex';progs=[];$('progs').style.display='none';prog.style.display='none';if(state==='ready')say('');$('dropTitle').textContent='Program selected';$('dropHint').textContent='Drop another to replace it';paint()},
  candidates(list,plausible){if(state==='busy'||!picked)return;progs=list||[];if(progs.length)listProgs(progs,0)},
  exeChosen(rel){let i=progs.findIndex(c=>c.exe===rel);if(i<0){progs.push({exe:rel,why:'chosen by you'});i=progs.length-1}listProgs(progs,i)},

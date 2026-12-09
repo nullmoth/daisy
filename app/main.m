@@ -46,14 +46,14 @@ static NSString *js(NSString *s) {   // a JSON string literal
     [self.win center]; [self.win makeKeyAndOrderFront:nil]; [NSApp activateIgnoringOtherApps:YES];
     [self check];
 }
-- (void)check {   // only Apple's compiler can be missing; everything else ships inside the app
+- (void)check {   // 1: Apple's compiler is missing, the user can install it; anything else: this app is incomplete (convert.sh)
     __weak App *me = self;
     [self run:@[@"--check"] line:^(NSString *l) {} then:^(int rc) { me.checkRc = rc; me.checked = YES; [me sendReady];
-        if (!rc) { [me.poll invalidate]; me.poll = nil; } }];
+        if (rc != 1) { [me.poll invalidate]; me.poll = nil; } }];
 }
 - (void)sendReady {
     if (!self.loaded || !self.checked) return;
-    [self call:[NSString stringWithFormat:@"daisy.tools(%@)", self.checkRc ? @"false" : @"true"]];
+    [self call:[NSString stringWithFormat:@"daisy.tools(%d)", self.checkRc]];
     static BOOL autoDone;   // DAISY_AUTOCONVERT=1 with a game opened on the app presses Convert itself (unattended tests)
     if (!autoDone && !self.checkRc && self.src && getenv("DAISY_AUTOCONVERT")) { autoDone = YES; [self chosen:self.src]; [self call:@"document.getElementById('convert').click()"]; }
 }

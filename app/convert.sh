@@ -136,10 +136,11 @@ open(out, "wb").write(plistlib.dumps(d))' "$ek" "$ev" "$net" "$mic" "${ORIG_ENTS
 HOSTARCH=x86_64; [ "$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ] && HOSTARCH=arm64   # the CPU, not uname -m: a Mac with a changed model identity answers a model name
 PY="${DAISY_PY:-$R/py/$HOSTARCH/bin/python3}"; export PYTHONDONTWRITEBYTECODE=1 PATH="$R/bin:/usr/bin:/bin:/usr/sbin:/sbin"   # system tools only, as on any Mac
 
+# 0: ready; 1: Apple's compiler is missing; 2: this DAISY.app is incomplete, which installing Apple's tools cannot mend
 check() {
     local rc=0
     if ! xcode-select -p >/dev/null 2>&1 || ! xcrun -f clang >/dev/null 2>&1; then echo "NEED clang"; rc=1; fi
-    "$PY" -I -B -c 'import capstone' >/dev/null 2>&1 || { echo "BROKEN python or capstone missing from the app"; rc=1; }
+    "$PY" -I -B -c 'import capstone' >/dev/null 2>&1 || { echo "BROKEN python or capstone missing from the app"; rc=2; }
     return $rc
 }
 [ "$1" = --check ] && { check; exit $?; }
@@ -148,7 +149,11 @@ check() {
 [ "$1" = --candidates ] && { "$PY" -I -B "$R/kit/tools/intake.py" --list "$2"; exit $?; }
 [ "$1" = --send-logs ] && { "$PY" -I -B "$R/kit/tools/sendlogs.py" "$2" "$3" "$4"; exit $?; }   # the Send logs button: <version> <notes> <contact>
 [ -e "$1" ] || { echo "FAILED: nothing at $1"; exit 1; }
-check >/dev/null || { echo "FAILED: Apple's developer tools are not installed yet"; exit 1; }
+check >/dev/null; case $? in
+    0) ;;
+    1) echo "FAILED: Apple's developer tools are not installed yet"; exit 1;;
+    *) echo "FAILED: this copy of DAISY is incomplete (its own Python or capstone is missing or does not start)"; exit 1;;
+esac
 
 echo "STAGE Preparing"; echo "PROGRESS 0"
 # the shared kit copy is brought up to date by one conversion at a time (two at once rsync --delete'd each other's
