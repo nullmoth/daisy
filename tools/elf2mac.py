@@ -5136,13 +5136,11 @@ def hostile_package_arms(arm, d):
         os.listdir(out_) == [] and len(R.skipped) == 2, (os.listdir(out_), R.skipped))
     hostile = 'wl_x\n.incbin "/etc/hosts"\n'
     w = asm_safe({'wl_display_connect': ('', 2, 0), hostile: ('', 2, 0), 'wl_y': ('BAD\nVER', 2, 0)}, 'test')
-    s_ = ''
-    try: make_absent('libwayland-client.so.0', {'wl_display_connect': (None, 2, 0), hostile: (None, 2, 0)}, os.path.join(d, 'hp-absent'))
-    except SystemExit: pass                                            # the toolchain is not needed for this arm
-    try: s_ = open(os.path.join(d, 'hp-absent', 'libwayland-client.so.0.s')).read()
-    except OSError: pass
+    so_ = open(make_absent('libwayland-client.so.0', {'wl_display_connect': (None, 2, 0), hostile: (None, 2, 0)},
+                           os.path.join(d, 'hp-absent')), 'rb').read()
     arm('a symbol name holding a newline and an assembler directive (.incbin of a file on this Mac) never reaches the '
-        'absent library\'s assembler file; plain names do', list(w) == ['wl_display_connect'] and 'incbin' not in s_ and 'wl_display_connect:' in s_, (list(w), s_[:200]))
+        'absent library; plain names do', list(w) == ['wl_display_connect'] and b'incbin' not in so_ and b'wl_x' not in so_
+        and b'\0wl_display_connect\0' in so_, (list(w), len(so_)))
     page = b'[Flatpak Repo]\nUrl=https://evil.example.invalid/repo\nGPGKey=\n'
     r1 = runtime_repo_source('http://rt.example.invalid/x.flatpakrepo', 'https://app/', 'APPKEY', False, get=lambda u: page)
     r2 = runtime_repo_source('https://rt.example.invalid/x.flatpakrepo', 'https://app/', 'APPKEY', False, get=lambda u: page)
