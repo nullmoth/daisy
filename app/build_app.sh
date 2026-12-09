@@ -1,8 +1,33 @@
 #!/bin/bash
 # app/build_app.sh [out dir]: build DAISY.app, the converter, with the conversion tools inside it
+# app/build_app.sh --check-inputs: only say which of the build's inputs are missing
 # built beside the old app and swapped in at the end: a build that stops on a missing input (set -e) leaves the
 # DAISY.app that was there, not half of a new one
-set -e; H="$(cd "$(dirname "$0")/.." && pwd)"; FINAL="${1:-$H/build}/DAISY.app"; O="$FINAL.building"; rm -rf "$O"
+set -e; H="$(cd "$(dirname "$0")/.." && pwd)"
+SYS="${DAISY_SYS:-$HOME/Work/pe2mac-data/z64/sys}"; SYS32="${DAISY_SYS32:-$HOME/Work/pe2mac-data/z32/sys}"
+N="${DAISY_NET:-$HOME/Work/pe2mac-data/net}"; S="${DAISY_SC:-$HOME/Work/pe2mac-data/sc}"; X="${DAISY_BUNDLE:-$HOME/Work/pe2mac-data/py}"
+LLD_PATH="/opt/homebrew/opt/lld/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/bin:/usr/local/opt/lld/bin:/usr/local/opt/llvm/bin:/usr/local/bin"
+# every input is checked before anything is built, so one run names all that are missing (README.md, Building DAISY
+# from source) and leaves no half-built app behind
+miss=""; need() { miss="$miss
+  $1  $2"; }
+[ -d "$SYS" ] || need DAISY_SYS "$SYS (Microsoft's Visual C++ runtime DLLs, x64)"
+[ -d "$SYS32" ] || need DAISY_SYS32 "$SYS32 (the same DLLs, x86)"
+[ -x "$N/bin/netfix" ] && [ -f "$N/bin/DAISY.Compat.dll" ] || need DAISY_NET "$N/bin: netfix and DAISY.Compat.dll (net/build.sh)"
+[ -x "$S/bin/conv12" ] || need DAISY_SC "$S: the shader tools (bin/conv12 and the rest)"
+if [ ! -d "$X" ]; then need DAISY_BUNDLE "$X (Python 3.12, capstone wheels and the bundled tools)"
+else
+    for f in inst/cpython-3.12.14-macos-x86_64-none/bin/python3 inst/cpython-3.12.14-macos-aarch64-none/bin/python3 7z/7zz 7z/License.txt \
+             moltenvk/libMoltenVK.dylib moltenvk/LICENSE sdl2/libSDL2-2.0.0.dylib sdl2/LICENSE.txt yarax/yr yarax/LICENSE \
+             yararules/daisy.yarc yararules/LICENSE zstd/zstd zstd/LICENSE upx/upx upx/LICENSE upx/COPYING vkd3d/hlslc vkd3d/hlslc-LICENSE.txt; do
+        [ -e "$X/$f" ] || need DAISY_BUNDLE "$X/$f"
+    done
+    for a in x86_64 arm64; do ls "$X/wheels/capstone-"*"$a.whl" >/dev/null 2>&1 || need DAISY_BUNDLE "$X/wheels/capstone-*$a.whl"; done
+fi
+PATH="$LLD_PATH:$PATH" command -v ld.lld >/dev/null || need ld.lld "for the Linux plug-in helper (brew install lld)"
+if [ -n "$miss" ]; then echo "build_app: nothing was built; these inputs are missing:$miss" >&2; exit 1; fi
+[ "$1" = --check-inputs ] && { echo "build_app: every input is there"; exit 0; }
+FINAL="${1:-$H/build}/DAISY.app"; O="$FINAL.building"; rm -rf "$O"
 . "$H/versions.env"; have_clang=$(clang --version | head -1 | sed 's/.*version //;s/ .*//'); have_py=$(python3 --version 2>&1 | cut -d' ' -f2)
 echo "versions: clang $have_clang (pinned $CLANG), python $have_py (pinned $PYTHON), bundled python $PYTHON_BUNDLED"
 [ "$have_clang" = "$CLANG" ] && [ "$have_py" = "$PYTHON" ] || echo "versions: WARNING this machine differs from versions.env"
@@ -19,14 +44,12 @@ rsync -aL --exclude __pycache__ --exclude '*.pyc' --exclude '.DS_Store' "$H/pe2m
 LXR="${DAISY_DEBROOT:-$HOME/Library/Caches/DAISY/lxplug-root}"
 # elf2mac runs on the Python DAISY ships (DAISY_BUNDLE's standalone 3.12 for this Mac's processor), else DAISY_PY, else
 # the system's (3.9 on macOS: tools/*.py keep to what it parses, checked by the elf2mac selftest and preflight)
-BPY="${DAISY_BUNDLE:-$HOME/Work/pe2mac-data/py}/inst/cpython-3.12.14-macos-$([ "$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ] && echo aarch64 || echo x86_64)-none/bin/python3"
+BPY="$X/inst/cpython-3.12.14-macos-$([ "$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ] && echo aarch64 || echo x86_64)-none/bin/python3"
 [ -x "$BPY" ] || BPY="${DAISY_PY:-python3}"
 if [ ! -e "$LXR/usr/lib/x86_64-linux-gnu/libc.so.6" ]; then
     "$BPY" -B "$H/tools/elf2mac.py" debfetch amd64 "$LXR" libc6 libc6-dev libcrypt1 libcrypt-dev libgcc-s1 libgcc-14-dev linux-libc-dev \
         || { echo "build_app: the Debian root for the Linux plug-in helper could not be fetched"; exit 1; }
 fi
-LLD_PATH="/opt/homebrew/opt/lld/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/bin:/usr/local/opt/lld/bin:/usr/local/opt/llvm/bin:/usr/local/bin"
-PATH="$LLD_PATH:$PATH" command -v ld.lld >/dev/null || { echo "build_app: ld.lld is needed for the Linux plug-in helper (brew install lld)"; exit 1; }
 PATH="$LLD_PATH:$PATH" clang -target x86_64-linux-gnu --sysroot="$LXR" -fuse-ld=lld -O1 -pthread -ffile-prefix-map="$H"=. \
     "$H/linux/plug/lxplug.c" -ldl -lm -o "$C/Resources/kit/linux/lxplug" || { echo "build_app: the Linux plug-in helper did not build"; exit 1; }
 [ -s "$C/Resources/kit/linux/lxplug" ] || { echo "build_app: no Linux plug-in helper"; exit 1; }
@@ -45,19 +68,16 @@ rsync -a --exclude __pycache__ --exclude '*.pyc' "$H/tools/vendor" "$C/Resources
 # Unity Mono route (tools/unity_aot.sh): the fork patches, and the configure output for each pinned fork commit
 rsync -a "$H/tools/unity_patches" "$H/tools/unity_patches_legacy" "$H/tools/unity_autogen" "$C/Resources/kit/tools/"
 mkdir -p "$C/Resources/kit/tests/w64"; cp "$H/tests/d3d11/post.m" "$C/Resources/kit/tests/d3d11/"; cp "$H/tests/w64/exe_main.c" "$H/tests/w64/plug_main.c" "$H/tests/w64/vst3host.h" "$C/Resources/kit/tests/w64/"   # a program's entry, a 64-bit plug-in's entry
-rsync -a "${DAISY_SYS:-$HOME/Work/pe2mac-data/z64/sys}/" "$C/Resources/kit/sys/"
+rsync -a "$SYS/" "$C/Resources/kit/sys/"
 # .NET programs: netfix (a universal Mac tool) and DAISY.Compat.dll, built from net/ with the .NET SDK (net/build.sh);
 # Microsoft's compiler kit is not here, daisynet fetches it the first time
-N="${DAISY_NET:-$HOME/Work/pe2mac-data/net}"; [ -x "$N/bin/netfix" ] && [ -f "$N/bin/DAISY.Compat.dll" ] || { echo "missing netfix/DAISY.Compat in $N/bin (net/build.sh)" >&2; exit 1; }
 mkdir -p "$C/Resources/kit/net/bin"; cp "$N/bin/netfix" "$N/bin/DAISY.Compat.dll" "$C/Resources/kit/net/bin/"
-rsync -a "${DAISY_SYS32:-$HOME/Work/pe2mac-data/z32/sys}/" "$C/Resources/kit/sys32/"   # the same runtime DLLs, x86
+rsync -a "$SYS32/" "$C/Resources/kit/sys32/"   # the same runtime DLLs, x86
 # shader tools for Direct3D 12 and for Direct3D 11 tessellation/geometry stages: the DirectX shader compiler (LLVM licence),
 # our DXIL assembler, bytecode converter and Metal converter front end, Apple's Metal shader converter library
 # (its licence allows distributing the dylib for shader conversion); built for macOS 13 and later
-S="${DAISY_SC:-$HOME/Work/pe2mac-data/sc}"; [ -x "$S/bin/conv12" ] || { echo "missing shader tools in $S" >&2; exit 1; }
 rsync -a "$S/" "$C/Resources/kit/sc/"
 # self-contained: a standalone Python 3.12 per CPU with capstone, and 7-Zip (universal). Only Apple's compiler comes from the system.
-X="${DAISY_BUNDLE:-$HOME/Work/pe2mac-data/py}"
 T=$(mktemp -d /tmp/daisy-py.XXXXXX); printf 'import capstone, json, lzma, bz2, zlib, multiprocessing.spawn, multiprocessing.popen_spawn_posix, multiprocessing.resource_tracker, multiprocessing.queues, multiprocessing.synchronize, concurrent.futures.process, concurrent.futures.thread, encodings.idna, stringprep, unicodedata, ssl, urllib.request, zipfile, hashlib, base64\n' > "$T/stub.py"
 for a in x86_64:x86_64 arm64:aarch64; do   # only what the tools import (pyslim.py), so none of Python's own extras ship
     p="$X/inst/cpython-3.12.14-macos-${a#*:}-none"; d="$C/Resources/py/${a%%:*}"; w=$(ls "$X/wheels/capstone-"*"${a%%:*}.whl")
@@ -95,7 +115,7 @@ cp "$X/zstd/zstd" "$C/Resources/bin/"; cp "$X/zstd/LICENSE" "$C/Resources/bin/zs
 # UPX 4.2.4 (GPL-2.0+ with the UPX exception, a separate program run at build time): unpacks UPX-packed programs
 cp "$X/upx/upx" "$C/Resources/bin/"; cp "$X/upx/LICENSE" "$C/Resources/bin/upx-LICENSE"; cp "$X/upx/COPYING" "$C/Resources/bin/upx-COPYING"
 # the HLSL compiler a converted program uses for D3DCompile (vkd3d-shader 1.19, LGPL; convert.sh copies it into the app)
-cp "$X/vkd3d/hlslc" "$X/vkd3d/hlslc-LICENSE.txt" "$C/Resources/bin/" || { echo "missing $X/vkd3d/hlslc" >&2; exit 1; }
+cp "$X/vkd3d/hlslc" "$X/vkd3d/hlslc-LICENSE.txt" "$C/Resources/bin/"
 cat > "$C/Info.plist" <<'P'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
