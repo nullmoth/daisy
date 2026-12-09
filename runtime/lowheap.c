@@ -96,11 +96,28 @@ uint32_t pages_alloc(uint32_t size) {
     return a;   /* fresh from the reservation or zeroed on free, so always zero */
 }
 
+/* Guest pages are 4 KiB. A fixed mapping on macOS also replaces the rest of the
+   host page, which may belong to a different guest allocation. */
+static void clear_pages(uint8_t *p, size_t size) {
+    size_t mask = (size_t)getpagesize() - 1;
+    size_t head = -(uintptr_t)p & mask;
+    if (head > size) head = size;
+    memset(p, 0, head);
+    p += head;
+    size -= head;
+
+    size_t whole = size & ~mask;
+    if (whole && mmap(p, whole, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_ANON | MAP_PRIVATE, -1, 0) != MAP_FAILED) {
+        p += whole;
+        size -= whole;
+    }
+    memset(p, 0, size);
+}
+
 void pages_free(uint32_t addr, uint32_t size) {
     if (!size || size > MAX_ALLOC || addr < PE2_HEAP_LO || addr + size > PE2_HEAP_HI || addr + size < addr) return;
     size = (size + 0xfff) & ~0xfffu;
-    /* zero by remapping, so the next pages_alloc hands out zeroed memory */
-    mmap(P(addr), size, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_ANON | MAP_PRIVATE, -1, 0);
+    clear_pages(P(addr), size);
     pthread_mutex_lock(&g_lock);
     uint32_t i = 0;
     while (i < g_nfree && g_free[i].start < addr) i++;
