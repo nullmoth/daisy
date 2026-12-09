@@ -95,8 +95,11 @@ def identify(path, data=None):
     p = parse(b)
     if isinstance(p, str): return [] if p == 'not a Windows program' else [('unreadable', '', p)]
     secs, entry = p; found = {}
-    for nm, *_ in secs:
+    for nm, va, vs, rs, rp, ch in secs:
         hit = SECTIONS.get(nm.lower())
+        # SteamStub runs only when the entry point is in its .bind section: a program unwrapped (its original entry
+        # point restored, as in some DRM-free store builds) keeps .bind as dead bytes and is not protected
+        if hit == SECTIONS['.bind'] and not va <= entry < va + max(vs, rs): continue
         if hit: found.setdefault(hit, f'section {nm}')
     eb = entry_bytes(b, secs, entry)
     for n, k, rx in ENTRY:
@@ -160,8 +163,12 @@ def selftest():
     arm('PECompact is named by the name its loader carries', kinds(pe([('.text', WX, plain)], pec)) == [('packer', 'PECompact')], kinds(pe([('.text', WX, plain)], pec)))
     arm('Themida is stopped as copy protection, never as something to unpack',
         kinds(pe([('.text', CODE, plain), ('.themida', WX, rnd)])) == [('protector', 'Themida')], kinds(pe([('.text', CODE, plain), ('.themida', WX, rnd)])))
-    arm('SteamStub (.bind) is protection, and wins over a packer seen in the same file',
-        kinds(pe([('UPX0', WX, rnd), ('.bind', WX, plain)]))[0] == ('protector', 'SteamStub'), kinds(pe([('UPX0', WX, rnd), ('.bind', WX, plain)])))
+    arm('SteamStub (.bind holding the entry point) is protection, and wins over a packer seen in the same file',
+        kinds(pe([('UPX0', WX, rnd), ('.bind', WX, plain)], entry_sec=1))[0] == ('protector', 'SteamStub'), kinds(pe([('UPX0', WX, rnd), ('.bind', WX, plain)], entry_sec=1)))
+    arm('a leftover .bind (SteamStub removed, entry point back in .text) is not protection',
+        kinds(pe([('.text', CODE, plain), ('.data', DATA, plain), ('.bind', WX, plain)])) == []
+        and stop_message('Game.exe', None, pe([('.text', CODE, plain), ('.bind', WX, plain)])) is None,
+        kinds(pe([('.text', CODE, plain), ('.data', DATA, plain), ('.bind', WX, plain)])))
     m = stop_message('Game.exe', None, pe([('.vmp0', WX, rnd)]))
     arm('the stop message names the program and the protector, and says protection is never removed',
         m is not None and 'Game.exe' in m and 'VMProtect' in m and 'never removes' in m, m)

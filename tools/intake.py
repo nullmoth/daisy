@@ -922,7 +922,9 @@ if e and wrapped_jar(e[0][1]):
     print(json.dumps(dict(kind='java', package='exe-wrapper', folder=_f, jar=os.path.basename(_g), top=_f,
                           title=os.path.basename(_g)[:-4], candidates=[dict(exe=os.path.basename(_g), score=0, why='a Java program in a Windows wrapper')])))
     sys.exit(0)
-if '.bind' in sections(e[0][1]): sys.exit("the game's program is locked by Steam's DRM (SteamStub), which DAISY cannot rewrite")
+if '.bind' in sections(e[0][1]):   # SteamStub only when its .bind holds the entry point (packers.py); else an unwrapped leftover
+    import packers
+    if any(n == 'SteamStub' for _, n, _ in packers.identify(e[0][1])): sys.exit("the game's program is locked by Steam's DRM (SteamStub), which DAISY cannot rewrite")
 _, g, b = e[0]; f = os.path.dirname(g); top = f; eng = ''
 def clr(x):   # a .NET assembly: its PE has a CLR runtime header (data directory 14)
     try:
