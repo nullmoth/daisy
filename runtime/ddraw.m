@@ -26,7 +26,7 @@ uint32_t com_vtable(const char *iface, const char *const *methods, uint32_t n);
 void *com_new(uint32_t vtbl, uint32_t size);
 #ifdef PE2_GUI32
 NSView *w64_view(void *h);
-static NSView *hwnd_view(uint32_t h) { return w64_view((void *)(uintptr_t)h); }
+static NSView *hwnd_view(uint32_t h) { return h > 0x10000u && h < 0xc0000000u ? w64_view(P(h)) : nil; }
 #else
 NSView *pe2_hwnd_view(uint32_t h);
 static NSView *hwnd_view(uint32_t h) { return pe2_hwnd_view(h); }

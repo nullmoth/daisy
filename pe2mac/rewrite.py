@@ -414,7 +414,7 @@ class Rewriter:
                 i = self.insns[r]
                 if i.mnemonic not in ('push', 'mov') or not i.operands or i.operands[-1].type != X.X86_OP_IMM: continue
                 t = (i.operands[-1].imm & 0xffffffff) - pe.base
-                if t in self.insns or t in new or not pe.is_exec(t): continue
+                if t in self.entries or t in new or not pe.is_exec(t): continue
                 o = pe.off(t - 1)
                 if o is None: continue
                 # MinGW packs a function straight after the previous one's jmp (OpenArena's qsort comparator at 0x441e3c)
