@@ -798,13 +798,14 @@ int pe2_dik_pop(uint8_t *scan, int *down, uint32_t *time, uint32_t *seq) {
     *scan = e.scan; *down = e.down; *time = e.time; *seq = e.seq; return 1;
 }
 extern void (*w64_input_tap)(int kind, int a, int b);
+extern void pe2_dinput_signal(int kind);
 static void w32_input_tap(int kind, int a, int b) {
     static int lg = -1; if (lg < 0) lg = getenv("PE2_INPUTLOG") != 0;
     if (lg && kind != 2) fprintf(stderr, "pe2: input %d %d %d\n", kind, a, b);
-    if (kind == 0 && a > 0 && a < 256) { pe2_dik[a] = b ? 0x80 : 0; pe2_dik_event((uint8_t)a, b); }
-    else if (kind == 1 && a >= 0 && a < 8) { pe2_mouse_btn[a] = b ? 0x80 : 0; if (b) pe2_mouse_press[a] = 0x80; }
-    else if (kind == 2) { pe2_mouse_dx += a; pe2_mouse_dy += b; }
-    else if (kind == 3) pe2_mouse_dz += a;
+    if (kind == 0 && a > 0 && a < 256) { pe2_dik[a] = b ? 0x80 : 0; pe2_dik_event((uint8_t)a, b); pe2_dinput_signal(1); }
+    else if (kind == 1 && a >= 0 && a < 8) { pe2_mouse_btn[a] = b ? 0x80 : 0; if (b) pe2_mouse_press[a] = 0x80; pe2_dinput_signal(2); }
+    else if (kind == 2) { __atomic_fetch_add(&pe2_mouse_dx, a, __ATOMIC_ACQ_REL); __atomic_fetch_add(&pe2_mouse_dy, b, __ATOMIC_ACQ_REL); pe2_dinput_signal(2); }
+    else if (kind == 3) { __atomic_fetch_add(&pe2_mouse_dz, a, __ATOMIC_ACQ_REL); pe2_dinput_signal(2); }
 }
 __attribute__((constructor)) static void w32_input_init(void) { w64_input_tap = w32_input_tap; }
 int pe2_mouse_captured;

@@ -110,15 +110,18 @@ static void autoclick(void) { static const char *c; static int init; static doub
    game: switching away (Cmd-Tab, a click on another app) or holding Command gives the pointer back, and a click in the
    game's window takes it again. Games re-centre the pointer every frame, which otherwise froze it for the whole Mac. */
 static int g_clip, g_letgo, g_cursor_hidden; static volatile int g_owned = 1;
+static w64win *g_fs_win; static int g_fs_active; static void fs_apply(void);
 static void mouse_apply(void) {   /* main thread */
     int own = NSApp.isActive && !g_letgo; if (own != g_owned && getenv("W64_TRACE")) fprintf(stderr, "w64: mouse %s\n", own ? "taken by the game" : "given back"); g_owned = own;
-    CGAssociateMouseAndMouseCursorPosition(!(own && g_clip));
+    /* In PE2_WINDOWED=1, keep mouse/cursor associated so absolute GetCursorPos & locationInWindow stay live 1:1. */
+    CGAssociateMouseAndMouseCursorPosition(!(own && g_clip && !getenv("PE2_WINDOWED")));
     int hide = own && g_hide; if (hide != g_cursor_hidden) { if (hide) [NSCursor hide]; else [NSCursor unhide]; g_cursor_hidden = hide; }
 }
 static void mouse_watch(void) {   /* main thread, once */
     static int once; if (once) return; once = 1; NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
-    [nc addObserverForName:NSApplicationDidResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; mouse_apply(); }];
-    [nc addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; g_letgo = 0; mouse_apply(); }];
+    [nc addObserverForName:NSApplicationDidResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; mouse_apply(); fs_apply(); }];
+    [nc addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; g_letgo = 0; mouse_apply(); fs_apply(); }];
+    [nc addObserverForName:NSApplicationWillTerminateNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; g_fs_active = 0; fs_apply(); }];
 }
 /* a click in a window that is not the program's (the menu bar's tray icons, a Cocoa menu) is that window's own: it was
    also sent to the focused program window as a mouse message, so a right-click on a tray icon reached the editor */
@@ -189,6 +192,30 @@ static int64_t cbt(int code, uint64_t wp, int64_t lp) {
 #endif
 #include "foreign.h"
 #include "win.h"
+static void fs_apply(void) {
+    if (g_fs_active && g_fs_win && W(g_fs_win) && g_fs_win->win && NSApp.isActive && !getenv("PE2_WINDOWED")) {
+        [NSApp setPresentationOptions:NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar];
+        if (g_fs_win->win.styleMask != NSWindowStyleMaskBorderless) g_fs_win->win.styleMask = NSWindowStyleMaskBorderless;
+        g_fs_win->win.hasShadow = NO;
+        g_fs_win->win.backgroundColor = [NSColor blackColor];
+        g_fs_win->win.level = NSMainMenuWindowLevel + 1;
+        [g_fs_win->win setFrame:[NSScreen mainScreen].frame display:YES];
+        if (g_fs_win->win.contentView.layer) g_fs_win->win.contentView.layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
+    } else {
+        [NSApp setPresentationOptions:NSApplicationPresentationDefault];
+        if (g_fs_win && W(g_fs_win) && g_fs_win->win) g_fs_win->win.level = NSNormalWindowLevel;
+    }
+}
+void w64_set_fullscreen(void *h, int on) {
+    if (getenv("PE2_WINDOWED")) return;
+    w64win *w = W(h);
+    on_main(^{
+        mouse_watch();
+        if (on && w && w->win) { g_fs_win = w; g_fs_active = 1; }
+        else if (!on && (!w || w == g_fs_win)) { g_fs_active = 0; g_fs_win = 0; }
+        fs_apply();
+    });
+}
 void w64_bar(w64win *w) { showbar(w); }
 /* Windows activates a window when its program shows it; macOS may delay or refuse focus, and then no key event arrives */
 /* WM_QUIT belongs to the thread that asked for it: each thread has its own (one global slot let a worker's quit end
@@ -202,8 +229,8 @@ U(GetAsyncKeyState, int16_t, int k) { pump(0); return g_key[k & 255] ? (int16_t)
 static uint8_t keyst(int k) { k &= 255; uint8_t v = g_key[k] & 0x80; if (k == 0x14) v |= ([NSEvent modifierFlags] & NSEventModifierFlagCapsLock) ? 1 : 0; else if (k == 0x90) v |= 1; else v |= g_tog[k] & 1; return v; }
 U(GetKeyState, int16_t, int k) { uint8_t v = keyst(k); return (int16_t)((v & 0x80 ? 0x8000 : 0) | (v & 1)); }
 U(GetKeyboardState, int, uint8_t *o) { for (int i = 0; i < 256; i++) o[i] = keyst(i); return 1; }
-U(GetCursorPos, int, int32_t *p) { if (g_tcur_on) { p[0] = g_tcur[0]; p[1] = g_tcur[1]; return 1; } NSPoint m = [NSEvent mouseLocation]; p[0] = m.x; p[1] = w64_screen().height - m.y; return 1; }
-U(SetCursorPos, int, int x, int y) { if (g_tcur_on) { g_tcur[0] = x; g_tcur[1] = y; return 1; } { static int n; if (getenv("W64_TRACE") && n++ < 3) fprintf(stderr, "w64: SetCursorPos %d,%d owned %d\n", x, y, g_owned); } if (!g_owned) return 1; CGWarpMouseCursorPosition(CGPointMake(x, y)); return 1; }
+U(GetCursorPos, int, int32_t *p) { if (g_tcur_on) { p[0] = g_tcur[0]; p[1] = g_tcur[1]; return 1; } if (getenv("PE2_WINDOWED") && g_focus && g_focus->win) { p[0] = (int32_t)g_mx; p[1] = (int32_t)g_my; return 1; } NSPoint m = [NSEvent mouseLocation]; p[0] = m.x; p[1] = w64_screen().height - m.y; return 1; }
+U(SetCursorPos, int, int x, int y) { if (g_tcur_on) { g_tcur[0] = x; g_tcur[1] = y; return 1; } { static int n; if (getenv("W64_TRACE") && n++ < 3) fprintf(stderr, "w64: SetCursorPos %d,%d owned %d\n", x, y, g_owned); } if (getenv("PE2_WINDOWED")) { g_mx = x; g_my = y; return 1; } if (!g_owned) return 1; CGEventSourceSetLocalEventsSuppressionInterval(NULL, 0.0); CGWarpMouseCursorPosition(CGPointMake(x, y)); return 1; }
 U(ShowCursor, int, int s) { static int c; c += s ? 1 : -1; int h = c < 0; if (h != g_hide) { g_hide = h; on_main(^{ mouse_apply(); }); } return c; }
 U(ClipCursor, int, const int32_t *r) { int k = r != 0; if (k != g_clip) { g_clip = k; on_main(^{ mouse_apply(); }); } return 1; }
 U(GetDesktopWindow, void *, void) { return &g_desk; }

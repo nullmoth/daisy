@@ -958,13 +958,15 @@ NATIVE(winmm, timeSetEvent, 5) {
     pthread_mutex_lock(&g_mmt_l); t->id = ++g_mmt_id; t->next = g_mmt; g_mmt = t; pthread_mutex_unlock(&g_mmt_l);
     pthread_t th; pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 1 << 20); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
     if (pthread_create(&th, &at, mmt_main, t)) { t->stop = 1; return 0; }
+    if (getenv("PE2_TRACE")) fprintf(stderr, "winmm: timeSetEvent(delay=%u, res=%u, fn=%#x, flags=%#x) -> %u\n", a[0], a[1], a[2], a[4], t->id);
     return t->id;
 }
 NATIVE(winmm, timeKillEvent, 1) {
     pthread_mutex_lock(&g_mmt_l); mmt *t = g_mmt; while (t && t->id != a[0]) t = t->next; if (t) t->stop = 1; pthread_mutex_unlock(&g_mmt_l);
+    if (getenv("PE2_TRACE")) fprintf(stderr, "winmm: timeKillEvent(%u) -> %u\n", a[0], t ? 0u : 97u);
     return t ? 0 : 97;   /* TIMERR_NOERROR / MMSYSERR_INVALPARAM; the thread ends at its next wake (never joined: the call can come from the timer's own procedure) */
 }
-NATIVE(winmm, timeGetDevCaps, 2) { if (a[1] < 8) return 97; uint32_t *c = P(a[0]); c[0] = 1; c[1] = 1000000; return 0; }
+NATIVE(winmm, timeGetDevCaps, 2) { if (a[1] < 8) return 97; uint32_t *c = P(a[0]); c[0] = 1; c[1] = 1000000; if (getenv("PE2_TRACE")) fprintf(stderr, "winmm: timeGetDevCaps(sz=%u) -> min=1 max=1000000\n", a[1]); return 0; }
 
 /* no other copy of the program is running: a named mutex it opens does not exist */
 NATIVE(kernel32, OpenMutexA, 3) { set_last_error(2); return 0; }
