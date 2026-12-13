@@ -17,6 +17,7 @@
 #define DSERR_INVALIDPARAM 0x80070057u
 #define DSERR_NOINTERFACE 0x80004002u
 #define DSERR_BUFFERLOST 0x88780096u
+#define DS_TRACE(fmt, ...) do { if (getenv("PE2_TRACE")) fprintf(stderr, "dsound: " fmt "\n", ##__VA_ARGS__); } while (0)
 
 static const char *DS_M[] = {"QueryInterface", "AddRef", "Release", "CreateSoundBuffer", "GetCaps", "DuplicateSoundBuffer",
                              "SetCooperativeLevel", "Compact", "GetSpeakerConfig", "SetSpeakerConfig", "Initialize", "VerifyCertification"};
@@ -143,7 +144,7 @@ static void audio_start(void) {
 }
 
 /* ---------------- IDirectSound8 ---------------- */
-static uint32_t ds_create(gp pp) {
+uint32_t pe2_dsound_create_obj(void) {
     if (!vt_ds) {
         vt_ds = com_vtable("IDirectSound8", DS_M, 12); vt_dsb = com_vtable("IDirectSoundBuffer8", DSB_M, 24);
         vt_3db = com_vtable("IDirectSound3DBuffer", D3B_M, 21); vt_3dl = com_vtable("IDirectSound3DListener", D3L_M, 18);
@@ -151,7 +152,11 @@ static uint32_t ds_create(gp pp) {
     }
     audio_start();
     dsdev *d = calloc(1, sizeof *d); d->obj = wrap(vt_ds, d);
-    PUTOBJ(pp, d->obj);
+    DS_TRACE("create_obj -> %#x", d->obj);
+    return d->obj;
+}
+static uint32_t ds_create(gp pp) {
+    PUTOBJ(pp, pe2_dsound_create_obj());
     return DS_OK;
 }
 NATIVE_ORD(dsound, DirectSoundCreate, 1, 3) { return ds_create(a[1]); }
@@ -185,16 +190,17 @@ NATIVE_ORD(dsound, GetDeviceID, 9, 2) { memset(P(a[1]), 0, 16); return DS_OK; }
 COM(IDirectSound8, QueryInterface, 3) { PUTOBJ(a[2], a[0]); return DS_OK; }
 COM(IDirectSound8, AddRef, 1) { return ++((uint32_t *)P(a[0]))[CO_REF]; }
 COM(IDirectSound8, Release, 1) { uint32_t *o = P(a[0]); return o[CO_REF] ? --o[CO_REF] : 0; }
-COM(IDirectSound8, SetCooperativeLevel, 3) { return DS_OK; }
+COM(IDirectSound8, SetCooperativeLevel, 3) { DS_TRACE("SetCooperativeLevel(hwnd=%#x, level=%#x) -> DS_OK", a[1], a[2]); return DS_OK; }
 COM(IDirectSound8, Compact, 1) { return DS_OK; }
 COM(IDirectSound8, GetSpeakerConfig, 2) { *(uint32_t *)P(a[1]) = 4; return DS_OK; }   /* DSSPEAKER_STEREO */
 COM(IDirectSound8, SetSpeakerConfig, 2) { return DS_OK; }
-COM(IDirectSound8, Initialize, 2) { return DS_OK; }
+COM(IDirectSound8, Initialize, 2) { DS_TRACE("Initialize(%#x) -> DS_OK", a[1]); return DS_OK; }
 COM(IDirectSound8, VerifyCertification, 2) { *(uint32_t *)P(a[1]) = 0; return DS_OK; }
 COM(IDirectSound8, GetCaps, 2) {
     uint32_t *c = P(a[1]); uint32_t sz = c[0]; memset(c + 1, 0, sz - 4);
     c[1] = 0x00000f5f; c[2] = 100; c[3] = 200000;            /* flags: primary/secondary mono/stereo/8/16, continuous rate */
     c[5] = 64; c[6] = 64; c[7] = 64; c[8] = 64; c[9] = 64; c[10] = 64;   /* max hw mixing / 3D buffers (all "free") */
+    DS_TRACE("GetCaps(sz=%u) -> flags=%#x", sz, c[1]);
     return DS_OK;
 }
 static dsbuf *buf_new(uint32_t flags, uint32_t size, const uint8_t *wfx) {
@@ -214,6 +220,7 @@ COM(IDirectSound8, CreateSoundBuffer, 4) {
     b->primary = primary;
     if (primary) { b->channels = 2; b->bits = 16; b->freq = b->base_freq = OUT_RATE; }
     if (!primary && (!b->channels || (b->bits != 8 && b->bits != 16))) fprintf(stderr, "dsound: buffer format %u ch %u bit not mixed\n", b->channels, b->bits);
+    DS_TRACE("CreateSoundBuffer(flags=%#x, size=%u, ch=%u, rate=%u, bits=%u) -> %#x", flags, size, b->channels, b->freq, b->bits, b->obj);
     PUTOBJ(a[2], b->obj);
     return DS_OK;
 }
@@ -223,6 +230,7 @@ COM(IDirectSound8, DuplicateSoundBuffer, 3) {
     b->ref = 1; b->playing = 0; b->pos = 0; b->notes = 0; b->nnotes = 0; b->obj3d = b->objnot = 0;
     b->obj = wrap(vt_dsb, b);
     pthread_mutex_lock(&g_mix); b->next = g_bufs; g_bufs = b; pthread_mutex_unlock(&g_mix);
+    DS_TRACE("DuplicateSoundBuffer(%#x) -> %#x", a[1], b->obj);
     PUTOBJ(a[2], b->obj);
     return DS_OK;
 }
@@ -233,17 +241,23 @@ COM(IDirectSoundBuffer8, QueryInterface, 3) {
     dsbuf *b = B(a[0]);
     if (guid_is(a[1], 0x279AFA86)) {                       /* IID_IDirectSound3DBuffer */
         if (!b->obj3d) b->obj3d = wrap(vt_3db, b);
+        b->ref++;
+        DS_TRACE("Buffer::QI(3DBuffer) -> %#x", b->obj3d);
         PUTOBJ(a[2], b->obj3d); return DS_OK;
     }
     if (guid_is(a[1], 0x279AFA84)) {                       /* IID_IDirectSound3DListener */
         if (!g_l3d_obj) g_l3d_obj = wrap(vt_3dl, b);
+        DS_TRACE("Buffer::QI(3DListener) -> %#x", g_l3d_obj);
         PUTOBJ(a[2], g_l3d_obj); return DS_OK;
     }
     if (guid_is(a[1], 0xB0210783)) {                       /* IID_IDirectSoundNotify */
         if (!b->objnot) b->objnot = wrap(vt_not, b);
+        b->ref++;
+        DS_TRACE("Buffer::QI(Notify) -> %#x", b->objnot);
         PUTOBJ(a[2], b->objnot); return DS_OK;
     }
     if (guid_is(a[1], 0x6825A449) || guid_is(a[1], 0x279AFA85)) { PUTOBJ(a[2], a[0]); b->ref++; return DS_OK; }  /* IDirectSoundBuffer8 / Buffer */
+    DS_TRACE("Buffer::QI(%08x) -> NOINTERFACE", a[1] ? *(uint32_t *)P(a[1]) : 0);
     PUTOBJ(a[2], 0);
     return DSERR_NOINTERFACE;                              /* IKsPropertySet (EAX) etc: the game falls back */
 }
@@ -272,6 +286,7 @@ COM(IDirectSoundBuffer8, GetFormat, 4) {
     *(uint16_t *)(w + 12) = b->channels * b->bits / 8; *(uint32_t *)(w + 8) = b->base_freq * *(uint16_t *)(w + 12); *(uint16_t *)(w + 14) = b->bits;
     if (a[1]) memcpy(P(a[1]), w, a[2] < 18 ? a[2] : 18);
     if (a[3]) *(uint32_t *)P(a[3]) = 18;
+    DS_TRACE("GetFormat -> ch=%u, rate=%u, bits=%u", b->channels, b->base_freq, b->bits);
     return DS_OK;
 }
 COM(IDirectSoundBuffer8, GetVolume, 2) { *(int32_t *)P(a[1]) = B(a[0])->volume; return DS_OK; }
@@ -295,19 +310,32 @@ COM(IDirectSoundBuffer8, Lock, 8) {
 COM(IDirectSoundBuffer8, Unlock, 5) { return DS_OK; }
 COM(IDirectSoundBuffer8, Play, 4) {
     dsbuf *b = B(a[0]);
+    DS_TRACE("Play(%#x, primary=%d, flags=%#x, size=%u)", a[0], b->primary, a[3], b->size);
     pthread_mutex_lock(&g_mix); b->playing = 1; b->looping = a[3] & 1; if (b->pos >= b->size) b->pos = 0; pthread_mutex_unlock(&g_mix);
     return DS_OK;
 }
 COM(IDirectSoundBuffer8, Stop, 1) { dsbuf *b = B(a[0]); pthread_mutex_lock(&g_mix); b->playing = 0; pthread_mutex_unlock(&g_mix); return DS_OK; }
 COM(IDirectSoundBuffer8, SetCurrentPosition, 2) { dsbuf *b = B(a[0]); pthread_mutex_lock(&g_mix); b->pos = b->size ? a[1] % b->size : 0; pthread_mutex_unlock(&g_mix); return DS_OK; }
-COM(IDirectSoundBuffer8, SetFormat, 2) { return DS_OK; }
+COM(IDirectSoundBuffer8, SetFormat, 2) {
+    dsbuf *b = B(a[0]);
+    if (a[1]) {
+        const uint8_t *wfx = P(a[1]);
+        uint16_t ch = *(const uint16_t *)(wfx + 2), bits = *(const uint16_t *)(wfx + 14);
+        uint32_t rate = *(const uint32_t *)(wfx + 4);
+        if (ch) b->channels = ch;
+        if (rate) b->base_freq = b->freq = rate;
+        if (bits) b->bits = bits;
+    }
+    DS_TRACE("SetFormat(ch=%u, rate=%u, bits=%u) -> DS_OK", b->channels, b->freq, b->bits);
+    return DS_OK;
+}
 COM(IDirectSoundBuffer8, SetVolume, 2) { B(a[0])->volume = (int32_t)a[1]; return DS_OK; }
 COM(IDirectSoundBuffer8, SetPan, 2) { B(a[0])->pan = (int32_t)a[1]; return DS_OK; }
 COM(IDirectSoundBuffer8, SetFrequency, 2) { dsbuf *b = B(a[0]); b->freq = a[1] ? a[1] : b->base_freq; return DS_OK; }
 COM(IDirectSoundBuffer8, Restore, 1) { return DS_OK; }
-COM(IDirectSoundBuffer8, SetFX, 4) { return DSERR_NOINTERFACE; }
+COM(IDirectSoundBuffer8, SetFX, 4) { DS_TRACE("SetFX -> NOINTERFACE"); return DSERR_NOINTERFACE; }
 COM(IDirectSoundBuffer8, AcquireResources, 4) { return DS_OK; }
-COM(IDirectSoundBuffer8, GetObjectInPath, 5) { return DSERR_NOINTERFACE; }
+COM(IDirectSoundBuffer8, GetObjectInPath, 5) { DS_TRACE("GetObjectInPath -> NOINTERFACE"); return DSERR_NOINTERFACE; }
 
 /* ---------------- 3D buffer / listener / notify ---------------- */
 COM(IDirectSound3DBuffer, QueryInterface, 3) { return DSERR_NOINTERFACE; }

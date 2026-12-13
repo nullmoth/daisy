@@ -682,7 +682,12 @@ NATIVE(kernel32, GetEnvironmentVariableW, 3) {
 }
 void pe2_temp_ready(void);
 NATIVE(kernel32, GetTempPathW, 2) { pe2_temp_ready(); return wcopy_ret("C:\\TEMP\\", a[1], a[0]); }
-NATIVE(kernel32, GetLogicalDriveStringsW, 2) { if (a[0] < 5) return 4; uint16_t *o = P(a[1]); o[0] = 'C'; o[1] = ':'; o[2] = '\\'; o[3] = 0; o[4] = 0; return 4; }
+NATIVE(kernel32, GetLogicalDriveStringsW, 2) {
+    if (a[0] < 9 || !a[1]) return 9;
+    static const uint16_t drives[9] = {'C', ':', '\\', 0, 'D', ':', '\\', 0, 0};
+    memcpy(P(a[1]), drives, sizeof drives);
+    return 8;
+}
 NATIVE(kernel32, QueryDosDeviceW, 3) { set_last_error(2); return 0; }
 NATIVE(kernel32, SetHandleInformation, 3) { return 1; }
 NATIVE(kernel32, GetFileAttributesExW, 3) {

@@ -587,6 +587,14 @@ static uint32_t newf(FILE *h, int text) {
     return A32(&b[i]);
 }
 static void freef(int i) { pthread_mutex_lock(&g_fm); g_hf[i] = 0; memset(&g_iob[i], 0, sizeof *g_iob); pthread_mutex_unlock(&g_fm); }
+/* Keep MSVC _iobuf._flag (+0xc) in sync with host FILE* EOF/error state so inline MSVC6 feof()/ferror() macros work. */
+static inline void fsync_flags(int i) {
+    if (i < 0 || !g_hf[i]) return;
+    uint32_t fl = g_iob[i].flag & ~0x30u;
+    if (feof(g_hf[i]))   fl |= 0x10u;   /* _IOEOF */
+    if (ferror(g_hf[i])) fl |= 0x20u;   /* _IOERR */
+    g_iob[i].flag = fl;
+}
 /* "r", "w+b", "rt, ccs=UTF-8", "rbN" ... to the Mac's mode, and whether reads translate line ends */
 static int hmode(const char *m, char *o) {
     int k = 0, text = !(g_fmode & 0x8000), plus = 0; char base = 'r';
@@ -632,7 +640,8 @@ CRT(_fileno) { int i = fslot(a[0]); return i < 0 ? (uint32_t)-1 : (uint32_t)file
 /* reads: text mode turns CR LF into LF */
 static int frd(int i) {
     FILE *h = g_hf[i]; int c = getc(h);
-    if (c == '\r' && g_text[i]) { int n = getc(h); if (n == '\n') return '\n'; if (n != EOF) ungetc(n, h); }
+    if (c == '\r' && g_text[i]) { int n = getc(h); if (n == '\n') { fsync_flags(i); return '\n'; } if (n != EOF) ungetc(n, h); }
+    fsync_flags(i);
     return c;
 }
 CRT(fgetc) { int i = fslot(a[0]); return i < 0 ? (uint32_t)-1 : (uint32_t)frd(i); }
@@ -644,17 +653,17 @@ CRT(_fgetchar) { iob(); return (uint32_t)frd(0); }
 CRT(_filbuf) { int i = fslot(a[0]); if (i < 0) return (uint32_t)-1; g_iob[i].cnt = 0; return (uint32_t)frd(i); }
 CRT(fgetwc) { int i = fslot(a[0]); if (i < 0) return 0xffff; int c = frd(i); return c == EOF ? 0xffff : (uint32_t)c; }
 CRT(getwc) { int i = fslot(a[0]); if (i < 0) return 0xffff; int c = frd(i); return c == EOF ? 0xffff : (uint32_t)c; }
-CRT(ungetc) { FILE *h = HF(a[1]); return h && (int32_t)a[0] != -1 ? (uint32_t)ungetc((int)(a[0] & 0xff), h) : (uint32_t)-1; }
-CRT(ungetwc) { FILE *h = HF(a[1]); return h && (a[0] & 0xffff) != 0xffff ? (ungetc((int)(a[0] & 0xff), h), a[0] & 0xffff) : 0xffff; }
-CRT(_ungetc_nolock) { FILE *h = HF(a[1]); return h ? (uint32_t)ungetc((int)(a[0] & 0xff), h) : (uint32_t)-1; }
+CRT(ungetc) { int i = fslot(a[1]); if (i < 0 || (int32_t)a[0] == -1) return (uint32_t)-1; int r = ungetc((int)(a[0] & 0xff), g_hf[i]); fsync_flags(i); return (uint32_t)r; }
+CRT(ungetwc) { int i = fslot(a[1]); if (i < 0 || (a[0] & 0xffff) == 0xffff) return 0xffff; ungetc((int)(a[0] & 0xff), g_hf[i]); fsync_flags(i); return a[0] & 0xffff; }
+CRT(_ungetc_nolock) { int i = fslot(a[1]); if (i < 0) return (uint32_t)-1; int r = ungetc((int)(a[0] & 0xff), g_hf[i]); fsync_flags(i); return (uint32_t)r; }
 CRT(fread) {
     int i = fslot(a[3]); if (i < 0 || !a[1]) return 0; size_t want = (size_t)a[1] * a[2];
-    if (!g_text[i]) return (uint32_t)fread(P(a[0]), a[1], a[2], g_hf[i]);
+    if (!g_text[i]) { size_t r = fread(P(a[0]), a[1], a[2], g_hf[i]); fsync_flags(i); return (uint32_t)r; }
     uint8_t *d = P(a[0]); size_t n = 0; while (n < want) { int c = frd(i); if (c == EOF) break; d[n++] = (uint8_t)c; }
     return (uint32_t)(n / a[1]);
 }
-CRT(_fread_nolock) { int i = fslot(a[3]); return i < 0 || !a[1] ? 0 : (uint32_t)fread(P(a[0]), a[1], a[2], g_hf[i]); }
-CRT(fread_s) { int i = fslot(a[4]); return i < 0 || !a[2] ? 0 : (uint32_t)fread(P(a[0]), a[2], a[3], g_hf[i]); }
+CRT(_fread_nolock) { int i = fslot(a[3]); if (i < 0 || !a[1]) return 0; size_t r = fread(P(a[0]), a[1], a[2], g_hf[i]); fsync_flags(i); return (uint32_t)r; }
+CRT(fread_s) { int i = fslot(a[4]); if (i < 0 || !a[2]) return 0; size_t r = fread(P(a[0]), a[2], a[3], g_hf[i]); fsync_flags(i); return (uint32_t)r; }
 CRT(fgets) {
     int i = fslot(a[2]); if (i < 0 || (int32_t)a[1] <= 0) return 0; char *d = S(0); int n = 0;
     while (n < (int32_t)a[1] - 1) { int c = frd(i); if (c == EOF) break; d[n++] = (char)c; if (c == '\n') break; }
@@ -683,21 +692,21 @@ CRT(_putws) { iob(); for (const wc *s = WS(0); *s; s++) fputc(*s < 256 ? *s : '?
 CRT(fflush) { if (!a[0]) { fflush(0); return 0; } FILE *h = HF(a[0]); return h ? (uint32_t)fflush(h) : 0; }
 CRT(_fflush_nolock) { FILE *h = HF(a[0]); return h ? (uint32_t)fflush(h) : (uint32_t)fflush(0); }
 CRT(_flushall) { fflush(0); return 0; }
-CRT(feof) { FILE *h = HF(a[0]); return h ? (uint32_t)(feof(h) ? 0x10 : 0) : 0; }
-CRT(ferror) { FILE *h = HF(a[0]); return h ? (uint32_t)(ferror(h) ? 0x20 : 0) : 0; }
-CRT(clearerr) { FILE *h = HF(a[0]); if (h) clearerr(h); return 0; }
-CRT(clearerr_s) { FILE *h = HF(a[0]); if (h) clearerr(h); return 0; }
-CRT(fseek) { FILE *h = HF(a[0]); return h ? (fseeko(h, (int32_t)a[1], (int)a[2]) ? fail() : 0) : (uint32_t)-1; }
-CRT(_fseek_nolock) { FILE *h = HF(a[0]); return h ? (fseeko(h, (int32_t)a[1], (int)a[2]) ? fail() : 0) : (uint32_t)-1; }
-CRT(_fseeki64) { FILE *h = HF(a[0]); return h ? (fseeko(h, I64(a, 1), (int)a[3]) ? fail() : 0) : (uint32_t)-1; }
-CRT(_fseeki64_nolock) { FILE *h = HF(a[0]); return h ? (fseeko(h, I64(a, 1), (int)a[3]) ? fail() : 0) : (uint32_t)-1; }
+CRT(feof) { int i = fslot(a[0]); if (i < 0) return 0; fsync_flags(i); return feof(g_hf[i]) ? 0x10 : 0; }
+CRT(ferror) { int i = fslot(a[0]); if (i < 0) return 0; fsync_flags(i); return ferror(g_hf[i]) ? 0x20 : 0; }
+CRT(clearerr) { int i = fslot(a[0]); if (i >= 0) { clearerr(g_hf[i]); fsync_flags(i); } return 0; }
+CRT(clearerr_s) { int i = fslot(a[0]); if (i >= 0) { clearerr(g_hf[i]); fsync_flags(i); } return 0; }
+CRT(fseek) { int i = fslot(a[0]); if (i < 0) return (uint32_t)-1; int r = fseeko(g_hf[i], (int32_t)a[1], (int)a[2]); fsync_flags(i); return r ? fail() : 0; }
+CRT(_fseek_nolock) { int i = fslot(a[0]); if (i < 0) return (uint32_t)-1; int r = fseeko(g_hf[i], (int32_t)a[1], (int)a[2]); fsync_flags(i); return r ? fail() : 0; }
+CRT(_fseeki64) { int i = fslot(a[0]); if (i < 0) return (uint32_t)-1; int r = fseeko(g_hf[i], I64(a, 1), (int)a[3]); fsync_flags(i); return r ? fail() : 0; }
+CRT(_fseeki64_nolock) { int i = fslot(a[0]); if (i < 0) return (uint32_t)-1; int r = fseeko(g_hf[i], I64(a, 1), (int)a[3]); fsync_flags(i); return r ? fail() : 0; }
 CRT(ftell) { FILE *h = HF(a[0]); return h ? (uint32_t)ftello(h) : (uint32_t)-1; }
 CRT(_ftell_nolock) { FILE *h = HF(a[0]); return h ? (uint32_t)ftello(h) : (uint32_t)-1; }
 CRT(_ftelli64) { FILE *h = HF(a[0]); return h ? (uint64_t)ftello(h) : (uint64_t)-1; }
 CRT(_ftelli64_nolock) { FILE *h = HF(a[0]); return h ? (uint64_t)ftello(h) : (uint64_t)-1; }
-CRT(rewind) { FILE *h = HF(a[0]); if (h) rewind(h); return 0; }
+CRT(rewind) { int i = fslot(a[0]); if (i >= 0) { rewind(g_hf[i]); fsync_flags(i); } return 0; }
 CRT(fgetpos) { FILE *h = HF(a[0]); if (!h) return (uint32_t)-1; int64_t p = ftello(h); memcpy(P(a[1]), &p, 8); return 0; }
-CRT(fsetpos) { FILE *h = HF(a[0]); if (!h) return (uint32_t)-1; int64_t p; memcpy(&p, P(a[1]), 8); return fseeko(h, p, SEEK_SET) ? fail() : 0; }
+CRT(fsetpos) { int i = fslot(a[0]); if (i < 0) return (uint32_t)-1; int64_t p; memcpy(&p, P(a[1]), 8); int r = fseeko(g_hf[i], p, SEEK_SET); fsync_flags(i); return r ? fail() : 0; }
 CRT(setvbuf) { FILE *h = HF(a[0]); if (!h) return (uint32_t)-1; int m = a[2] == 4 ? _IONBF : a[2] == 0x40 ? _IOLBF : _IOFBF; return (uint32_t)setvbuf(h, 0, m, a[3] ? a[3] : BUFSIZ); }
 CRT(setbuf) { FILE *h = HF(a[0]); if (h) setvbuf(h, 0, a[1] ? _IOFBF : _IONBF, BUFSIZ); return 0; }
 CRT(_lock_file) { FILE *h = HF(a[0]); if (h) flockfile(h); return 0; }
@@ -750,7 +759,7 @@ static int sget(sin_t *s) {
     else { if (s->i >= s->lim) return EOF; c = s->w == 2 ? ((const wc *)s->s)[s->i] : s->s[s->i]; if (!c) return EOF; s->i++; }
     if (c != EOF) s->n++; return c;
 }
-static void sunget(sin_t *s, int c) { if (c == EOF) return; s->n--; if (s->fi >= 0) ungetc(c & 0xff, g_hf[s->fi]); else s->i--; }
+static void sunget(sin_t *s, int c) { if (c == EOF) return; s->n--; if (s->fi >= 0) { ungetc(c & 0xff, g_hf[s->fi]); fsync_flags(s->fi); } else s->i--; }
 static void sstore(uint32_t p, int len, uint64_t v) { if (!p) return; if (len == 2) *(uint8_t *)P(p) = (uint8_t)v; else if (len == 1) *(uint16_t *)P(p) = (uint16_t)v; else if (len == 4) memcpy(P(p), &v, 8); else *(uint32_t *)P(p) = (uint32_t)v; }
 static int scan(sin_t *in, const void *fp, int fw, const uint32_t *ap, int wide, int secure) {
     size_t i = 0; int k = 0, got = 0, conv = 0;

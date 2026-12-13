@@ -360,11 +360,16 @@ int pe2_has_luajit(void) {
 static module *mod_by_base(uint32_t b) { for (uint32_t i = 0; i < g_nmods; i++) if (g_mods[i].base == b) return &g_mods[i]; return 0; }
 static const char *base_name(const char *p) { const char *s = strrchr(p, '\\'); if (!s) s = strrchr(p, '/'); return s ? s + 1 : p; }
 
+static module *mod_by_name_any(const char *tmp) {
+    for (uint32_t i = 0; i < g_nmods; i++) if (!strcasecmp(g_mods[i].name, tmp)) return &g_mods[i];
+    return 0;
+}
 uint32_t pe2_module_by_name(const char *name) {
     const char *b = base_name(name);
     char tmp[80]; snprintf(tmp, sizeof tmp, "%s", b);
     if (!strchr(tmp, '.')) strlcat(tmp, ".dll", sizeof tmp);
-    for (uint32_t i = 0; i < g_nmods; i++) if (!strcasecmp(g_mods[i].name, tmp)) return g_mods[i].base;
+    module *m = mod_by_name_any(tmp);
+    if (m) return (!m->is_dll || m->refs > 0) ? m->base : 0;
     return native_hmod(tmp);
 }
 const char *pe2_module_name(uint32_t h) {
@@ -473,16 +478,16 @@ uint32_t pe2_load_library(const char *name) {
     char tmp[80]; snprintf(tmp, sizeof tmp, "%s", base_name(name));
     if (!strchr(tmp, '.')) strlcat(tmp, ".dll", sizeof tmp);
     if (!strcasecmp(tmp, "msvcrt.dll")) snprintf(tmp, sizeof tmp, "msvcr71.dll");
-    uint32_t h = pe2_module_by_name(tmp);
-    module *m = h ? mod_by_base(h) : 0;
+    module *m = mod_by_name_any(tmp);
     if (m) {
         if (!m->refs && m->pristine) {                    /* reload after a full FreeLibrary */
             memcpy(P(m->base), m->pristine, m->size);
             if (getenv("PE2_TRACE")) fprintf(stderr, "pe2: reloading %s\n", m->name);
             m->refs = 1; dll_attach(m);
         } else m->refs++;
-        return h;
+        return m->base;
     }
+    uint32_t h = native_hmod(tmp);
     /* DirectX's helper libraries are not part of Windows; when the game ships Microsoft's own (TrackMania: d3dx9_30.dll
        from its DirectX cabinet, see tools/intake.py), its rewritten copy is complete where runtime/d3dx9.m covers the
        common calls, so it wins. Everything else DAISY provides keeps DAISY's version (a game's d3d9.dll or ddraw.dll
@@ -595,11 +600,14 @@ static void dll_attach(module *m) {
     if (!ok) fprintf(stderr, "pe2: DllMain of %s returned FALSE\n", m->name);
     m->attached = 1;
 }
-/* FreeLibrary: the last reference detaches the DLL */
+/* FreeLibrary: the last reference detaches the DLL; freeing an already-unloaded handle returns FALSE
+   (programs like Heavy Gear II loop `while (FreeLibrary(h))` to ensure a module is fully unloaded). */
 int pe2_free_library(uint32_t h) {
+    if (!h) { set_last_error(6 /* ERROR_INVALID_HANDLE */); return 0; }
     module *m = mod_by_base(h);
     if (!m) return 1;
-    if (m->refs && --m->refs == 0 && m->is_dll && m->attached) {
+    if (!m->refs) { set_last_error(126 /* ERROR_MOD_NOT_FOUND */); return 0; }
+    if (--m->refs == 0 && m->is_dll && m->attached) {
         if (getenv("PE2_TRACE")) fprintf(stderr, "pe2: unloading %s\n", m->name);
         if (m->entry_rva) { uint32_t args[3] = {m->base, 0 /* DLL_PROCESS_DETACH */, 0}; pe2_callback(m->base + m->entry_rva, args, 3); }
         m->attached = 0;

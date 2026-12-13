@@ -283,12 +283,38 @@ NATIVE(kernel32, GetDiskFreeSpaceA, 5) {
     *(uint32_t *)P(a[1]) = 8; *(uint32_t *)P(a[2]) = 512; *(uint32_t *)P(a[3]) = clusters; *(uint32_t *)P(a[4]) = clusters * 2;
     return 1;
 }
-NATIVE(kernel32, GetDriveTypeA, 1) { return 3; }
-NATIVE(kernel32, GetDriveTypeW, 1) { return 3; }
-NATIVE(kernel32, GetLogicalDrives, 0) { return 4; }
+NATIVE(kernel32, GetDriveTypeA, 1) {
+    if (a[0]) {
+        const char *s = P(a[0]);
+        if (tolower((unsigned char)s[0]) == 'd' && s[1] == ':') return 5;   /* DRIVE_CDROM */
+    }
+    return 3;   /* DRIVE_FIXED */
+}
+NATIVE(kernel32, GetDriveTypeW, 1) {
+    if (a[0]) {
+        const uint16_t *s = P(a[0]);
+        if ((s[0] == 'D' || s[0] == 'd') && s[1] == ':') return 5;         /* DRIVE_CDROM */
+    }
+    return 3;   /* DRIVE_FIXED */
+}
+NATIVE(kernel32, GetLogicalDrives, 0) { return 4 | 8; }                     /* C: and D: */
+NATIVE(kernel32, GetLogicalDriveStringsA, 2) {
+    static const char drives[] = "C:\\\0D:\\\0";
+    if (a[0] < 9 || !a[1]) return 9;
+    memcpy(P(a[1]), drives, 9);
+    return 8;
+}
 NATIVE(kernel32, GetVolumeInformationA, 8) {
-    if (a[1]) strcpy(P(a[1]), "MAC"); if (a[3]) *(uint32_t *)P(a[3]) = 0x12345678;
-    if (a[4]) *(uint32_t *)P(a[4]) = 255; if (a[5]) *(uint32_t *)P(a[5]) = 0x3; if (a[6]) strcpy(P(a[6]), "NTFS");
+    int is_cd = 0;
+    if (a[0]) {
+        const char *s = P(a[0]);
+        if (tolower((unsigned char)s[0]) == 'd' && s[1] == ':') is_cd = 1;
+    }
+    if (a[1]) strcpy(P(a[1]), is_cd ? "HG2" : "MAC");
+    if (a[3]) *(uint32_t *)P(a[3]) = 0x12345678;
+    if (a[4]) *(uint32_t *)P(a[4]) = 255;
+    if (a[5]) *(uint32_t *)P(a[5]) = 0x3;
+    if (a[6]) strcpy(P(a[6]), is_cd ? "CDFS" : "NTFS");
     return 1;
 }
 
