@@ -11,19 +11,40 @@ CC_A64 = ['clang', '-target', 'arm64-apple-macos13']
 import functools
 
 
+def is32(p):
+    import struct
+    try:
+        if not os.path.isfile(p): return False
+        with open(p, 'rb') as f:
+            b = f.read(4096)
+        pe, = struct.unpack_from('<I', b, 0x3c)
+        return b[:2] == b'MZ' and struct.unpack_from('<4sH', b, pe) == (b'PE\0\0', 0x14c)
+    except (OSError, struct.error):
+        return False
+
+
 @functools.lru_cache(maxsize=8)
 def lib_index(gamedir):
     """the program's libraries by file name: its own folder first, then folders below it (a Source engine game keeps
     launcher.dll, engine.dll and the rest in bin\\ and its game code in <mod>\\bin\\, and loads them by path; the
-    runtime finds a converted library by its file name). The nearest copy of a name wins."""
+    runtime finds a converted library by its file name). Prefer x86 DLLs, then the nearest copy."""
     idx = {}
     for root, dirs, files in os.walk(gamedir):
         depth = os.path.relpath(root, gamedir).count(os.sep) + (root != gamedir)
         if depth >= 3: dirs[:] = []; continue
         dirs[:] = sorted(d for d in dirs if d.lower() not in ('x64', 'linux64', 'osx64', '_commonredist', 'redist', 'sdk'))
         for f in sorted(files):
-            if f.lower().endswith(('.dll', '.exe', '.mfx')) and (f.lower() not in idx or idx[f.lower()][0] > depth):
-                idx[f.lower()] = (depth, os.path.join(root, f))
+            name = f.lower()
+            if not name.endswith(('.dll', '.exe', '.mfx')): continue
+            path = os.path.join(root, f)
+            if name in idx:
+                old_depth, old_path = idx[name]
+                # A nearer 64-bit DLL can hide the x86 copy before auto_modules checks the imports.
+                # Only inspect competing DLLs and keep the original ordering for links.
+                if name.endswith('.dll') and not os.path.islink(path) and not os.path.islink(old_path):
+                    if (not is32(old_path), old_depth) <= (not is32(path), depth): continue
+                elif old_depth <= depth: continue
+            idx[name] = (depth, path)
     return {k: v[1] for k, v in idx.items()}
 
 
@@ -98,10 +119,6 @@ def auto_modules(gamedir, exe):
     idx = lib_index(gamedir)
     try: packed = [l.strip().lower() for l in open(os.path.join(gamedir, '.daisy-packed')) if l.strip()]
     except OSError: packed = []
-    def is32(p):
-        b = open(p, 'rb').read(4096)
-        try: return b[:2] == b'MZ' and struct.unpack_from('<H', b, struct.unpack_from('<I', b, 0x3c)[0] + 4)[0] == 0x14c
-        except struct.error: return False
     def imports(p):
         pe = PE(p); out = []; rva = pe.dirs[1][0]
         while rva:
