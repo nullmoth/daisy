@@ -746,6 +746,16 @@ uint64_t pe2_callback(uint32_t orig, const uint32_t *args, uint32_t n) {
     uint32_t a2[16];
     if (!neu && (neu = thunk_target(orig, &ecx, &self)) && self && n >= 1 && n <= 16) { memcpy(a2, args, 4 * n); a2[0] = self; args = a2; }
     if (neu && !(neu >= g_text_lo && neu < g_text_hi)) neu = code_at(neu);
+    /* a callback that is one of our own natives is called directly: SDL2 registers a window class whose window
+       procedure is DefWindowProcW itself, and a native has no rewritten code to look up */
+    if (!neu) {
+        pe2_fn nf = pe2_native_at(orig);
+        if (nf) {
+            uint32_t a3[16] = {0};
+            if (args && n) memcpy(a3, args, 4 * (n < 16 ? n : 16));
+            return nf(a3);
+        }
+    }
     if (!neu) { fprintf(stderr, "pe2: callback to %#x has no rewritten code\n", orig); _exit(73); }
     volatile char here;
     uint64_t sp = ((uint64_t)(uintptr_t)&here - 512) & ~15ull;
