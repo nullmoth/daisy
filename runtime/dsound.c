@@ -180,6 +180,11 @@ NATIVE_ORD(dsound, DirectSoundEnumerateW, 3, 2) {
 }
 NATIVE_ORD(dsound, DirectSoundCaptureCreate, 6, 3) { return 0x88780078u; }
 NATIVE_ORD(dsound, DirectSoundCaptureEnumerateA, 7, 2) { return DS_OK; }
+/* SDL2 (2.0.5 and later) loads these two with the playback functions and gives up on DirectSound when either is
+   missing. There is no capture device: the listing is empty and creating one answers DSERR_NODRIVER, as the two
+   older entries above do. */
+NATIVE_ORD(dsound, DirectSoundCaptureCreate8, 12, 3) { if (a[1]) memset(P(a[1]), 0, 4); return 0x88780078u; }
+NATIVE_ORD(dsound, DirectSoundCaptureEnumerateW, 8, 2) { return DS_OK; }
 NATIVE_ORD(dsound, GetDeviceID, 9, 2) { memset(P(a[1]), 0, 16); return DS_OK; }
 
 COM(IDirectSound8, QueryInterface, 3) { PUTOBJ(a[2], a[0]); return DS_OK; }
