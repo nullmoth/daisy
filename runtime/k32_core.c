@@ -1101,3 +1101,18 @@ static uint32_t rw_stop(uint32_t id) {
 }
 NATIVE(kernel32, UnregisterWait, 1) { return rw_stop(a[0]); }
 NATIVE(kernel32, UnregisterWaitEx, 2) { return rw_stop(a[0]); }
+/* signal an event, semaphore or mutex, then wait on the other object (not atomic, as it is on Windows) */
+NATIVE(kernel32, SignalObjectAndWait, 4) {
+    uint32_t s[3] = {a[0], 1, 0};
+    if (!n_kernel32_SetEvent(s) && !n_kernel32_ReleaseSemaphore(s) && !n_kernel32_ReleaseMutex(s)) { set_last_error(6); return 0xffffffff; }
+    uint32_t w[3] = {a[1], a[2], a[3]}; return n_kernel32_WaitForSingleObjectEx(w);
+}
+/* HeapCompatibilityInformation (class 0): 2, the low-fragmentation heap; no other class is known here */
+NATIVE(kernel32, HeapQueryInformation, 5) {
+    if (a[1] != 0) { set_last_error(87); return 0; }
+    if (a[4]) *(uint32_t *)P(a[4]) = 4;
+    if (!a[2] || a[3] < 4) { set_last_error(122); return 0; }
+    *(uint32_t *)P(a[2]) = 2; return 1;
+}
+/* no frames are captured: lifted code has no x86 frame chain to walk from here */
+NATIVE(kernel32, RtlCaptureStackBackTrace, 4) { if (a[3]) *(uint32_t *)P(a[3]) = 0; return 0; }
