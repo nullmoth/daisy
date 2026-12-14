@@ -174,12 +174,26 @@ NATIVE_ORD(dsound, DirectSoundEnumerateW, 3, 2) {
     d9_callback4(a[0], 0, A32(d), A32(mod), a[1]);
 #else
     uint32_t args[4] = {0, A32(d), A32(mod), a[1]};
-    pe2_callback(a[0], args, 4);
+    /* Windows lists the default device (null GUID) and then each device with its own GUID. SDL2 skips the null
+       entry, so a second one with a GUID follows unless the callback returned 0 to stop the listing.
+       DirectSoundCreate ignores the GUID, so both open the same output. */
+    if ((uint32_t)pe2_callback(a[0], args, 4)) {
+        static const uint16_t spk[] = {'S','p','e','a','k','e','r','s',0};
+        static const uint8_t guid[16] = {0x44,0x41,0x49,0x53,0x59,0x00,0x01,0x40,0x80,0x00,0x00,0xaa,0x00,0x38,0x9b,0x71};
+        uint16_t *d2 = lo_alloc(sizeof spk, 1); uint8_t *g = lo_alloc(16, 1); memcpy(d2, spk, sizeof spk); memcpy(g, guid, 16);
+        uint32_t args2[4] = {A32(g), A32(d2), A32(mod), a[1]};
+        pe2_callback(a[0], args2, 4);
+    }
 #endif
     return DS_OK;
 }
 NATIVE_ORD(dsound, DirectSoundCaptureCreate, 6, 3) { return 0x88780078u; }
 NATIVE_ORD(dsound, DirectSoundCaptureEnumerateA, 7, 2) { return DS_OK; }
+/* SDL2 (2.0.5 and later) loads these two with the playback functions and gives up on DirectSound when either is
+   missing. There is no capture device: the listing is empty and creating one answers DSERR_NODRIVER, as the two
+   older entries above do. */
+NATIVE_ORD(dsound, DirectSoundCaptureCreate8, 12, 3) { if (a[1]) memset(P(a[1]), 0, 4); return 0x88780078u; }
+NATIVE_ORD(dsound, DirectSoundCaptureEnumerateW, 8, 2) { return DS_OK; }
 NATIVE_ORD(dsound, GetDeviceID, 9, 2) { memset(P(a[1]), 0, 16); return DS_OK; }
 
 COM(IDirectSound8, QueryInterface, 3) { PUTOBJ(a[2], a[0]); return DS_OK; }

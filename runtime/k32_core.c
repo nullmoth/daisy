@@ -538,6 +538,34 @@ NATIVE(kernel32, GetExitCodeProcess, 2) { *(uint32_t *)P(a[1]) = 259; return 1; 
 NATIVE(kernel32, SetPriorityClass, 2) { return 1; }
 NATIVE(kernel32, GetPriorityClass, 1) { return 0x20; }
 NATIVE(kernel32, GetProcessAffinityMask, 3) { *(uint32_t *)P(a[1]) = 0xff; *(uint32_t *)P(a[2]) = 0xff; return 1; }
+/* Processor groups, NUMA and the Windows 7 topology call. The Concurrency Runtime inside msvcr120.dll
+   (std::thread, std::mutex and std::condition_variable of Visual C++ 2013 run on it) looks these up with
+   GetProcAddress when the system says Windows 7 and throws scheduler_resource_allocation_error when one is missing.
+   One group, one NUMA node, one package, a core per logical processor, as GetSystemInfo reports them. 32-bit
+   layouts: GROUP_AFFINITY is 12 bytes {Mask, Group, Reserved[3]}. */
+static uint32_t lp_ncpu(void) { int n = 1; size_t l = sizeof n; sysctlbyname("hw.logicalcpu", &n, &l, 0, 0); return n < 1 ? 1 : n > 32 ? 32 : (uint32_t)n; }
+static uint32_t lp_mask(void) { uint32_t n = lp_ncpu(); return n >= 32 ? 0xffffffffu : (1u << n) - 1; }
+static void lp_group_affinity(uint8_t *g) { uint32_t m = lp_mask(); memset(g, 0, 12); memcpy(g, &m, 4); }
+NATIVE(kernel32, GetThreadGroupAffinity, 2) { if (!a[1]) { set_last_error(87); return 0; } lp_group_affinity(P(a[1])); return 1; }
+NATIVE(kernel32, SetThreadGroupAffinity, 3) { if (!a[1]) { set_last_error(87); return 0; } if (a[2]) lp_group_affinity(P(a[2])); return 1; }
+NATIVE(kernel32, GetNumaHighestNodeNumber, 1) { if (!a[0]) { set_last_error(87); return 0; } memset(P(a[0]), 0, 4); return 1; }
+NATIVE(kernel32, GetLogicalProcessorInformationEx, 3) {
+    /* entries {Relationship, Size, ...}: core 44 bytes (GroupCount at 30, GroupMask at 32), NUMA node 44 (GroupMask
+       at 32), package 44, group 76 (Maximum/ActiveGroupCount at 8, GroupInfo at 32: counts, then the mask at 72) */
+    if (!a[2]) { set_last_error(87); return 0; }
+    uint32_t rel = a[0], n = lp_ncpu(), mask = lp_mask(), need = 0, *len = P(a[2]); int all = rel == 0xffff;
+    if (all || rel == 0) need += 44 * n;
+    if (all || rel == 1) need += 44;
+    if (all || rel == 3) need += 44;
+    if (all || rel == 4) need += 76;
+    if (!a[1] || *len < need) { *len = need; set_last_error(122); return 0; }
+    uint8_t *o = P(a[1]); memset(o, 0, need); uint16_t one = 1;
+    if (all || rel == 0) for (uint32_t i = 0; i < n; i++, o += 44) { uint32_t h[2] = {0, 44}, m = 1u << i; memcpy(o, h, 8); memcpy(o + 30, &one, 2); memcpy(o + 32, &m, 4); }
+    if (all || rel == 1) { uint32_t h[2] = {1, 44}; memcpy(o, h, 8); memcpy(o + 32, &mask, 4); o += 44; }
+    if (all || rel == 3) { uint32_t h[2] = {3, 44}; memcpy(o, h, 8); memcpy(o + 30, &one, 2); memcpy(o + 32, &mask, 4); o += 44; }
+    if (all || rel == 4) { uint32_t h[2] = {4, 76}; memcpy(o, h, 8); memcpy(o + 8, &one, 2); memcpy(o + 10, &one, 2); o[32] = (uint8_t)n; o[33] = (uint8_t)n; memcpy(o + 72, &mask, 4); o += 76; }
+    *len = need; return 1;
+}
 NATIVE(kernel32, SetProcessAffinityMask, 2) { return 1; }
 NATIVE(kernel32, SetProcessWorkingSetSize, 3) { return 1; }
 NATIVE(kernel32, GetProcessTimes, 5) { for (int i = 1; i < 5; i++) memset(P(a[i]), 0, 8); return 1; }
@@ -924,6 +952,18 @@ NATIVE(kernel32, lstrlenW, 1) { return a[0] ? wlen(P(a[0])) : 0; }
 NATIVE(kernel32, lstrcpyA, 2) { strcpy(P(a[0]), P(a[1])); return a[0]; }
 NATIVE(kernel32, lstrcpynA, 3) { if (a[2]) { strncpy(P(a[0]), P(a[1]), a[2] - 1); ((char *)P(a[0]))[a[2] - 1] = 0; } return a[0]; }
 NATIVE(kernel32, lstrcatA, 2) { strcat(P(a[0]), P(a[1])); return a[0]; }
+/* the wide form; SDL2 imports it */
+NATIVE(kernel32, lstrcatW, 2) { if (!a[0] || !a[1]) return a[0]; uint16_t *d = P(a[0]); const uint16_t *s = P(a[1]); while (*d) d++; while ((*d++ = *s++)) {} return a[0]; }
+/* Event tracing (ETW). The Concurrency Runtime in msvcr120.dll registers with it on first use: it looks these six
+   up with GetProcAddress and calls through the pointer even when the lookup returned null. Registration succeeds
+   and no session ever enables the provider: the control callback is never called, level and flags stay 0.
+   TRACEHANDLE is 64 bits: two stack slots as an argument, edx:eax as a result. */
+NATIVE(advapi32, RegisterTraceGuidsW, 8) { if (a[7]) { uint64_t h = 1; memcpy(P(a[7]), &h, 8); } return 0; }
+NATIVE(advapi32, UnregisterTraceGuids, 2) { return 0; }
+NATIVE(advapi32, TraceEvent, 3) { return 0; }
+NATIVE(advapi32, GetTraceLoggerHandle, 1) { set_last_error(6); return ~0ull; }
+NATIVE(advapi32, GetTraceEnableLevel, 2) { return 0; }
+NATIVE(advapi32, GetTraceEnableFlags, 2) { return 0; }
 NATIVE(kernel32, lstrcmpA, 2) { int r = strcmp(P(a[0]), P(a[1])); return r < 0 ? 0xffffffff : r > 0; }
 NATIVE(kernel32, lstrcmpiA, 2) { int r = strcasecmp(P(a[0]), P(a[1])); return r < 0 ? 0xffffffff : r > 0; }
 /* Qt sends its fatal messages here when the program has no console: without them an abort() says nothing */
@@ -1014,3 +1054,65 @@ NATIVE(kernel32, DeleteTimerQueueTimer, 3) {
     pthread_mutex_lock(&g_mmt_l); mmt *t = g_mmt; while (t && t->id != a[1]) t = t->next; if (t) t->stop = 1; pthread_mutex_unlock(&g_mmt_l);
     return t != 0;
 }
+/* Registered waits. The Concurrency Runtime in msvcr120.dll registers one on the handle of each thread it did not
+   create, to clean up when that thread ends, and throws scheduler_resource_allocation_error when the registration
+   fails. A thread per wait, as the timer queue above: it waits in 50 ms slices so that UnregisterWait can stop it,
+   and calls WAITORTIMERCALLBACK(context, timed out). The records are never freed, so a late UnregisterWait still
+   finds its own. */
+typedef struct rwait { uint32_t id, handle, fn, ctx, ms, flags; volatile int stop, done; uint8_t *teb; struct rwait *next; } rwait;
+static rwait *g_rw; static uint32_t g_rw_id; static pthread_mutex_t g_rw_l = PTHREAD_MUTEX_INITIALIZER;
+static __thread rwait *t_rw;
+static void *rw_main(void *x) {
+    rwait *w = x; pe2_teb = w->teb; *teb32(TEB_TID) = (uint32_t)pthread_mach_thread_np(pthread_self()); pe2_thread_attach(1);
+    t_rw = w;
+    uint64_t due = w->ms == 0xffffffffu ? 0 : mono_ns() + (uint64_t)w->ms * 1000000ull;
+    while (!w->stop) {
+        uint32_t slice = 50;
+        if (due) { uint64_t now = mono_ns(), left = now >= due ? 0 : (due - now) / 1000000ull + 1; if (left < slice) slice = (uint32_t)left; }
+        uint32_t wa[2] = {w->handle, slice}, r = (uint32_t)n_kernel32_WaitForSingleObject(wa), timed;
+        if (w->stop) break;
+        if (r == 0 || r == 0x80) timed = 0;                         /* signaled (or an abandoned mutex) */
+        else if (r == 0x102) { if (!due || mono_ns() < due) continue; timed = 1; }
+        else break;                                                 /* the handle is no longer valid */
+        uint32_t ar[2] = {w->ctx, timed}; pe2_callback(w->fn, ar, 2);
+        if (w->flags & 8) break;                                    /* WT_EXECUTEONLYONCE */
+        if (due) due = mono_ns() + (uint64_t)w->ms * 1000000ull;
+    }
+    w->done = 1; return 0;
+}
+NATIVE(kernel32, RegisterWaitForSingleObject, 6) {
+    if (!a[0] || !a[2]) { set_last_error(87); return 0; }
+    if (a[1] != 0xffffffff && a[1] != 0xfffffffe && !h_type(a[1])) { set_last_error(6); return 0; }
+    rwait *w = calloc(1, sizeof *w); if (!w) { set_last_error(8); return 0; }
+    w->handle = a[1]; w->fn = a[2]; w->ctx = a[3]; w->ms = a[4]; w->flags = a[5]; w->teb = pe2_new_teb(256 << 10);
+    pthread_mutex_lock(&g_rw_l); w->id = ++g_rw_id | 0x7d000000u; w->next = g_rw; g_rw = w; pthread_mutex_unlock(&g_rw_l);
+    pthread_t th; pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 1 << 20); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&th, &at, rw_main, w)) { w->stop = w->done = 1; set_last_error(8); return 0; }
+    *(uint32_t *)P(a[0]) = w->id; return 1;
+}
+/* stops the wait and, unless the caller is that wait's own callback, gives its thread up to 200 ms to leave the wait:
+   the program closes the waited handle right after */
+static uint32_t rw_stop(uint32_t id) {
+    pthread_mutex_lock(&g_rw_l); rwait *w = g_rw; while (w && w->id != id) w = w->next; pthread_mutex_unlock(&g_rw_l);
+    if (!w) { set_last_error(6); return 0; }
+    w->stop = 1;
+    if (t_rw != w) for (int i = 0; i < 400 && !w->done; i++) usleep(500);
+    return 1;
+}
+NATIVE(kernel32, UnregisterWait, 1) { return rw_stop(a[0]); }
+NATIVE(kernel32, UnregisterWaitEx, 2) { return rw_stop(a[0]); }
+/* signal an event, semaphore or mutex, then wait on the other object (not atomic, as it is on Windows) */
+NATIVE(kernel32, SignalObjectAndWait, 4) {
+    uint32_t s[3] = {a[0], 1, 0};
+    if (!n_kernel32_SetEvent(s) && !n_kernel32_ReleaseSemaphore(s) && !n_kernel32_ReleaseMutex(s)) { set_last_error(6); return 0xffffffff; }
+    uint32_t w[3] = {a[1], a[2], a[3]}; return n_kernel32_WaitForSingleObjectEx(w);
+}
+/* HeapCompatibilityInformation (class 0): 2, the low-fragmentation heap; no other class is known here */
+NATIVE(kernel32, HeapQueryInformation, 5) {
+    if (a[1] != 0) { set_last_error(87); return 0; }
+    if (a[4]) *(uint32_t *)P(a[4]) = 4;
+    if (!a[2] || a[3] < 4) { set_last_error(122); return 0; }
+    *(uint32_t *)P(a[2]) = 2; return 1;
+}
+/* no frames are captured: lifted code has no x86 frame chain to walk from here */
+NATIVE(kernel32, RtlCaptureStackBackTrace, 4) { if (a[3]) *(uint32_t *)P(a[3]) = 0; return 0; }
