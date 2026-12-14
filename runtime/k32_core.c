@@ -1054,3 +1054,50 @@ NATIVE(kernel32, DeleteTimerQueueTimer, 3) {
     pthread_mutex_lock(&g_mmt_l); mmt *t = g_mmt; while (t && t->id != a[1]) t = t->next; if (t) t->stop = 1; pthread_mutex_unlock(&g_mmt_l);
     return t != 0;
 }
+/* Registered waits. The Concurrency Runtime in msvcr120.dll registers one on the handle of each thread it did not
+   create, to clean up when that thread ends, and throws scheduler_resource_allocation_error when the registration
+   fails. A thread per wait, as the timer queue above: it waits in 50 ms slices so that UnregisterWait can stop it,
+   and calls WAITORTIMERCALLBACK(context, timed out). The records are never freed, so a late UnregisterWait still
+   finds its own. */
+typedef struct rwait { uint32_t id, handle, fn, ctx, ms, flags; volatile int stop, done; uint8_t *teb; struct rwait *next; } rwait;
+static rwait *g_rw; static uint32_t g_rw_id; static pthread_mutex_t g_rw_l = PTHREAD_MUTEX_INITIALIZER;
+static __thread rwait *t_rw;
+static void *rw_main(void *x) {
+    rwait *w = x; pe2_teb = w->teb; *teb32(TEB_TID) = (uint32_t)pthread_mach_thread_np(pthread_self()); pe2_thread_attach(1);
+    t_rw = w;
+    uint64_t due = w->ms == 0xffffffffu ? 0 : mono_ns() + (uint64_t)w->ms * 1000000ull;
+    while (!w->stop) {
+        uint32_t slice = 50;
+        if (due) { uint64_t now = mono_ns(), left = now >= due ? 0 : (due - now) / 1000000ull + 1; if (left < slice) slice = (uint32_t)left; }
+        uint32_t wa[2] = {w->handle, slice}, r = (uint32_t)n_kernel32_WaitForSingleObject(wa), timed;
+        if (w->stop) break;
+        if (r == 0 || r == 0x80) timed = 0;                         /* signaled (or an abandoned mutex) */
+        else if (r == 0x102) { if (!due || mono_ns() < due) continue; timed = 1; }
+        else break;                                                 /* the handle is no longer valid */
+        uint32_t ar[2] = {w->ctx, timed}; pe2_callback(w->fn, ar, 2);
+        if (w->flags & 8) break;                                    /* WT_EXECUTEONLYONCE */
+        if (due) due = mono_ns() + (uint64_t)w->ms * 1000000ull;
+    }
+    w->done = 1; return 0;
+}
+NATIVE(kernel32, RegisterWaitForSingleObject, 6) {
+    if (!a[0] || !a[2]) { set_last_error(87); return 0; }
+    if (a[1] != 0xffffffff && a[1] != 0xfffffffe && !h_type(a[1])) { set_last_error(6); return 0; }
+    rwait *w = calloc(1, sizeof *w); if (!w) { set_last_error(8); return 0; }
+    w->handle = a[1]; w->fn = a[2]; w->ctx = a[3]; w->ms = a[4]; w->flags = a[5]; w->teb = pe2_new_teb(256 << 10);
+    pthread_mutex_lock(&g_rw_l); w->id = ++g_rw_id | 0x7d000000u; w->next = g_rw; g_rw = w; pthread_mutex_unlock(&g_rw_l);
+    pthread_t th; pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 1 << 20); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&th, &at, rw_main, w)) { w->stop = w->done = 1; set_last_error(8); return 0; }
+    *(uint32_t *)P(a[0]) = w->id; return 1;
+}
+/* stops the wait and, unless the caller is that wait's own callback, gives its thread up to 200 ms to leave the wait:
+   the program closes the waited handle right after */
+static uint32_t rw_stop(uint32_t id) {
+    pthread_mutex_lock(&g_rw_l); rwait *w = g_rw; while (w && w->id != id) w = w->next; pthread_mutex_unlock(&g_rw_l);
+    if (!w) { set_last_error(6); return 0; }
+    w->stop = 1;
+    if (t_rw != w) for (int i = 0; i < 400 && !w->done; i++) usleep(500);
+    return 1;
+}
+NATIVE(kernel32, UnregisterWait, 1) { return rw_stop(a[0]); }
+NATIVE(kernel32, UnregisterWaitEx, 2) { return rw_stop(a[0]); }
