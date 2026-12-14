@@ -5,9 +5,24 @@
 #include "w32heap.h"
 #include "../w64/glcore.h"
 uint32_t pe2_native_find(const char *dll, const char *name);
+#ifdef __aarch64__
+/* On arm64 P(x) is pe2_mem + x for every x, which turns a null pointer (glBufferData or glTexImage2D with no data)
+   into a valid one and an offset into a bound buffer (glVertexAttribPointer, glDrawElements) into a wild address.
+   Nothing of the program is mapped below its lowest module, so a value under that base is passed as it is. An
+   offset at or above that base (4 MB for a usual exe) is still taken for a pointer. */
+extern const pe2_modreg pe2_modules[];
+static inline void *gl32_p(uint32_t x) {
+    static uint32_t lowest;
+    if (!lowest) { uint32_t m = PE2_HEAP_LO; for (const pe2_modreg *r = pe2_modules; r->name; r++) if (r->desc->base < m) m = r->desc->base; lowest = m < 0x10000 ? 0x10000 : m; }
+    return x < lowest ? (void *)(uintptr_t)x : (void *)(pe2_mem + x);
+}
+#undef P
+#define P(x) gl32_p((uint32_t)(x))
+#endif
 #ifdef PE2_GUI32
 NSView *w64_dc_view(void *dc);
-static NSView *dc_view(uint32_t dc) { return w64_dc_view((void *)(uintptr_t)dc); }
+/* the program's DC handle is a guest address: the object is at P(handle), which on arm64 is not the bare value */
+static NSView *dc_view(uint32_t dc) { return dc >= 0x10000 ? w64_dc_view(P(dc)) : nil; }
 #else
 NSView *pe2_dc_view(uint32_t dc);
 static NSView *dc_view(uint32_t dc) { return pe2_dc_view(dc); }
