@@ -7,7 +7,8 @@
 uint32_t pe2_native_find(const char *dll, const char *name);
 #ifdef PE2_GUI32
 NSView *w64_dc_view(void *dc);
-static NSView *dc_view(uint32_t dc) { return w64_dc_view((void *)(uintptr_t)dc); }
+/* the program's DC handle is a guest address: the object is at P(handle), which on arm64 is not the bare value */
+static NSView *dc_view(uint32_t dc) { return dc >= 0x10000 ? w64_dc_view(P(dc)) : nil; }
 #else
 NSView *pe2_dc_view(uint32_t dc);
 static NSView *dc_view(uint32_t dc) { return pe2_dc_view(dc); }
