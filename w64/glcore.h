@@ -33,7 +33,11 @@ typedef struct glc {
        a scratch buffer at each draw, since a core context draws from buffers only */
     struct { const void *p; GLint size; GLenum type; GLboolean norm, integer; GLsizei stride; GLint vao; } ca[16];
     unsigned caon; GLuint cabuf, caibuf;
+    struct glc_pres *pres; uint64_t last_swap;   /* see glc_swap */
 } glc;
+/* which surface the layer shows and which are still waiting for the main thread to show them; on its own
+   allocation, never freed, because the block that updates it can run after the context is gone */
+typedef struct glc_pres { volatile int shown, pend[3]; } glc_pres;
 static __thread glc *t_glc; static __thread void *t_dc;
 
 static int glc_trace(void) { static int t = -1; if (t < 0) t = getenv("DAISY_GL_TRACE") != 0; return t; }
@@ -129,10 +133,30 @@ static void glc_destroy(glc *c) {
 static int glc_swap(void) {
     glc *c = t_glc; if (!c || !c->fbo) return 0;
     glFinish();
-    IOSurfaceRef s = c->surf[c->cur]; CFRetain(s); CALayer *ly = c->ly;
-    if (ly) dispatch_async(dispatch_get_main_queue(), ^{ [CATransaction begin]; [CATransaction setDisableActions:YES]; ly.contents = (id)s; [CATransaction commit]; CFRelease(s); });
-    else CFRelease(s);
-    c->cur = (c->cur + 1) % 3;
+    /* The next surface is one that is neither shown nor waiting to be shown, and frames are at least 1/60 s apart
+       (PE2_NO_VSYNC lifts that): a program that draws faster than the screen refreshes would otherwise clear and
+       redraw a surface the window server is still reading, which shows as black frames. */
+    if (!c->pres) { c->pres = (glc_pres *)calloc(1, sizeof *c->pres); c->pres->shown = -1; }
+    glc_pres *pr = c->pres; int was = c->cur;
+    IOSurfaceRef s = c->surf[was]; CFRetain(s); CALayer *ly = c->ly;
+    if (ly) {
+        __atomic_add_fetch(&pr->pend[was], 1, __ATOMIC_SEQ_CST);
+        void (^show)(void) = ^{ [CATransaction begin]; [CATransaction setDisableActions:YES]; ly.contents = (id)s; [CATransaction commit]; CFRelease(s);
+                                __atomic_store_n(&pr->shown, was, __ATOMIC_SEQ_CST); __atomic_sub_fetch(&pr->pend[was], 1, __ATOMIC_SEQ_CST); };
+        if (pthread_main_np()) show(); else dispatch_async(dispatch_get_main_queue(), show);
+    } else CFRelease(s);
+    static int novs = -1; if (novs < 0) novs = getenv("PE2_NO_VSYNC") != 0;
+    if (!novs) {
+        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), per = 1000000000ull / 60;
+        if (c->last_swap && now < c->last_swap + per) { struct timespec d = {0, (long)(c->last_swap + per - now)}; nanosleep(&d, 0); c->last_swap += per; }
+        else c->last_swap = now;
+    }
+    int nx = -1;
+    for (int tries = 0; nx < 0 && tries < 200; tries++) {            /* up to 100 ms for the main thread to catch up */
+        for (int k = 1; k <= 2 && nx < 0; k++) { int j = (was + k) % 3; if (j != __atomic_load_n(&pr->shown, __ATOMIC_SEQ_CST) && !__atomic_load_n(&pr->pend[j], __ATOMIC_SEQ_CST)) nx = j; }
+        if (nx < 0) { if (!ly || pthread_main_np()) break; usleep(500); }
+    }
+    c->cur = nx < 0 ? (was + 1) % 3 : nx;
     GLint dfb = 0; glGetIntegerv(G_FB_BINDING, &dfb);
     glBindFramebuffer(G_DRAW_FB, c->fbo);
     glFramebufferTexture2D(G_DRAW_FB, G_COLOR0, G_TEX_RECT, c->tex[c->cur], 0);
