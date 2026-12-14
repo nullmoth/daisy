@@ -924,6 +924,8 @@ NATIVE(kernel32, lstrlenW, 1) { return a[0] ? wlen(P(a[0])) : 0; }
 NATIVE(kernel32, lstrcpyA, 2) { strcpy(P(a[0]), P(a[1])); return a[0]; }
 NATIVE(kernel32, lstrcpynA, 3) { if (a[2]) { strncpy(P(a[0]), P(a[1]), a[2] - 1); ((char *)P(a[0]))[a[2] - 1] = 0; } return a[0]; }
 NATIVE(kernel32, lstrcatA, 2) { strcat(P(a[0]), P(a[1])); return a[0]; }
+/* the wide form; SDL2 imports it */
+NATIVE(kernel32, lstrcatW, 2) { if (!a[0] || !a[1]) return a[0]; uint16_t *d = P(a[0]); const uint16_t *s = P(a[1]); while (*d) d++; while ((*d++ = *s++)) {} return a[0]; }
 NATIVE(kernel32, lstrcmpA, 2) { int r = strcmp(P(a[0]), P(a[1])); return r < 0 ? 0xffffffff : r > 0; }
 NATIVE(kernel32, lstrcmpiA, 2) { int r = strcasecmp(P(a[0]), P(a[1])); return r < 0 ? 0xffffffff : r > 0; }
 /* Qt sends its fatal messages here when the program has no console: without them an abort() says nothing */
