@@ -109,11 +109,13 @@ static void autoclick(void) { static const char *c; static int init; static doub
 /* The mouse is the game's only while it is the active app and the player has not reached for Command, as with a Mac
    game: switching away (Cmd-Tab, a click on another app) or holding Command gives the pointer back, and a click in the
    game's window takes it again. Games re-centre the pointer every frame, which otherwise froze it for the whole Mac. */
-static int g_clip, g_letgo, g_cursor_hidden; static volatile int g_owned = 1;
+/* g_nocur is set while the program's cursor is none: SetCursor(NULL) removes the cursor on Windows, and SDL2 hides
+   it that way while the game has the mouse */
+static int g_clip, g_letgo, g_cursor_hidden, g_nocur; static volatile int g_owned = 1;
 static void mouse_apply(void) {   /* main thread */
     int own = NSApp.isActive && !g_letgo; if (own != g_owned && getenv("W64_TRACE")) fprintf(stderr, "w64: mouse %s\n", own ? "taken by the game" : "given back"); g_owned = own;
     CGAssociateMouseAndMouseCursorPosition(!(own && g_clip));
-    int hide = own && g_hide; if (hide != g_cursor_hidden) { if (hide) [NSCursor hide]; else [NSCursor unhide]; g_cursor_hidden = hide; }
+    int hide = own && (g_hide || g_nocur); if (hide != g_cursor_hidden) { if (hide) [NSCursor hide]; else [NSCursor unhide]; g_cursor_hidden = hide; }
 }
 static void mouse_watch(void) {   /* main thread, once */
     static int once; if (once) return; once = 1; NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
@@ -134,7 +136,7 @@ static void events_until(double secs) {   /* Cocoa's events until one comes or s
             switch (e.type) {
             case NSEventTypeKeyDown: { int cmd = (e.modifierFlags & NSEventModifierFlagCommand) != 0, desk = w->kid || w->menu || w->owner; if (cmd && desk && e.keyCode != 12 && e.keyCode != 4) { g_key[0x11] = 0x80; keyev(w, e.keyCode, 1, e.isARepeat); keyev(w, e.keyCode, 0, 0); fwd = 0; } else if (!cmd) { keyev(w, e.keyCode, 1, e.isARepeat); g_chars = e.characters.length ? [e.characters characterAtIndex:0] : 0; if (desk && g_chars >= 32 && g_chars < 0xf700 && g_chars != 127 && !(e.modifierFlags & NSEventModifierFlagControl)) g_typed[e.keyCode & 127] = (uint16_t)g_chars; else g_typed[e.keyCode & 127] = 0; fwd = 0; } break; }
             case NSEventTypeKeyUp: keyev(w, e.keyCode, 0, 0); fwd = 0; break;
-            case NSEventTypeFlagsChanged: if ((e.modifierFlags & NSEventModifierFlagCommand) && (g_clip || g_hide) && !g_letgo) { g_letgo = 1; mouse_apply(); }   /* Command gives the pointer back */
+            case NSEventTypeFlagsChanged: if ((e.modifierFlags & NSEventModifierFlagCommand) && (g_clip || g_hide || g_nocur) && !g_letgo) { g_letgo = 1; mouse_apply(); }   /* Command gives the pointer back */
                 { uint32_t vk = km[e.keyCode & 127][0]; if ((vk == 0x5b || vk == 0x5c) && (w->kid || w->menu || w->owner)) { int dn = (e.modifierFlags & NSEventModifierFlagCommand) != 0; g_key[0x11] = g_key[0xa2] = dn ? 0x80 : 0; post(w, dn ? 0x100 : 0x101, 0x11, 1 | 0x1dll << 16 | (dn ? 0 : 3ll << 30)); } else if (vk) keyev(w, e.keyCode, !g_key[vk], 0); break; }
             case NSEventTypeMouseMoved: case NSEventTypeLeftMouseDragged: case NSEventTypeRightMouseDragged: case NSEventTypeOtherMouseDragged: g_mx = p.x; g_my = H - p.y; { static double fx, fy; fx += e.deltaX; fy += e.deltaY; int ix = (int)fx, iy = (int)fy; fx -= ix; fy -= iy; if (ix || iy) { rawpush(0, ix, iy, 0, 0, 0, 0, 0); if (w64_input_tap) w64_input_tap(2, ix, iy); } } mouse(w, 0x200, 0, 0, 0, 0); break;
             case NSEventTypeLeftMouseDown: if (g_letgo) { g_letgo = 0; mouse_apply(); }   /* a click in the game takes it again */
