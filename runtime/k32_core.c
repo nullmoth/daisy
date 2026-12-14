@@ -954,6 +954,16 @@ NATIVE(kernel32, lstrcpynA, 3) { if (a[2]) { strncpy(P(a[0]), P(a[1]), a[2] - 1)
 NATIVE(kernel32, lstrcatA, 2) { strcat(P(a[0]), P(a[1])); return a[0]; }
 /* the wide form; SDL2 imports it */
 NATIVE(kernel32, lstrcatW, 2) { if (!a[0] || !a[1]) return a[0]; uint16_t *d = P(a[0]); const uint16_t *s = P(a[1]); while (*d) d++; while ((*d++ = *s++)) {} return a[0]; }
+/* Event tracing (ETW). The Concurrency Runtime in msvcr120.dll registers with it on first use: it looks these six
+   up with GetProcAddress and calls through the pointer even when the lookup returned null. Registration succeeds
+   and no session ever enables the provider: the control callback is never called, level and flags stay 0.
+   TRACEHANDLE is 64 bits: two stack slots as an argument, edx:eax as a result. */
+NATIVE(advapi32, RegisterTraceGuidsW, 8) { if (a[7]) { uint64_t h = 1; memcpy(P(a[7]), &h, 8); } return 0; }
+NATIVE(advapi32, UnregisterTraceGuids, 2) { return 0; }
+NATIVE(advapi32, TraceEvent, 3) { return 0; }
+NATIVE(advapi32, GetTraceLoggerHandle, 1) { set_last_error(6); return ~0ull; }
+NATIVE(advapi32, GetTraceEnableLevel, 2) { return 0; }
+NATIVE(advapi32, GetTraceEnableFlags, 2) { return 0; }
 NATIVE(kernel32, lstrcmpA, 2) { int r = strcmp(P(a[0]), P(a[1])); return r < 0 ? 0xffffffff : r > 0; }
 NATIVE(kernel32, lstrcmpiA, 2) { int r = strcasecmp(P(a[0]), P(a[1])); return r < 0 ? 0xffffffff : r > 0; }
 /* Qt sends its fatal messages here when the program has no console: without them an abort() says nothing */
