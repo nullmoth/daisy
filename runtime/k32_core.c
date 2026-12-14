@@ -538,6 +538,34 @@ NATIVE(kernel32, GetExitCodeProcess, 2) { *(uint32_t *)P(a[1]) = 259; return 1; 
 NATIVE(kernel32, SetPriorityClass, 2) { return 1; }
 NATIVE(kernel32, GetPriorityClass, 1) { return 0x20; }
 NATIVE(kernel32, GetProcessAffinityMask, 3) { *(uint32_t *)P(a[1]) = 0xff; *(uint32_t *)P(a[2]) = 0xff; return 1; }
+/* Processor groups, NUMA and the Windows 7 topology call. The Concurrency Runtime inside msvcr120.dll
+   (std::thread, std::mutex and std::condition_variable of Visual C++ 2013 run on it) looks these up with
+   GetProcAddress when the system says Windows 7 and throws scheduler_resource_allocation_error when one is missing.
+   One group, one NUMA node, one package, a core per logical processor, as GetSystemInfo reports them. 32-bit
+   layouts: GROUP_AFFINITY is 12 bytes {Mask, Group, Reserved[3]}. */
+static uint32_t lp_ncpu(void) { int n = 1; size_t l = sizeof n; sysctlbyname("hw.logicalcpu", &n, &l, 0, 0); return n < 1 ? 1 : n > 32 ? 32 : (uint32_t)n; }
+static uint32_t lp_mask(void) { uint32_t n = lp_ncpu(); return n >= 32 ? 0xffffffffu : (1u << n) - 1; }
+static void lp_group_affinity(uint8_t *g) { uint32_t m = lp_mask(); memset(g, 0, 12); memcpy(g, &m, 4); }
+NATIVE(kernel32, GetThreadGroupAffinity, 2) { if (!a[1]) { set_last_error(87); return 0; } lp_group_affinity(P(a[1])); return 1; }
+NATIVE(kernel32, SetThreadGroupAffinity, 3) { if (!a[1]) { set_last_error(87); return 0; } if (a[2]) lp_group_affinity(P(a[2])); return 1; }
+NATIVE(kernel32, GetNumaHighestNodeNumber, 1) { if (!a[0]) { set_last_error(87); return 0; } memset(P(a[0]), 0, 4); return 1; }
+NATIVE(kernel32, GetLogicalProcessorInformationEx, 3) {
+    /* entries {Relationship, Size, ...}: core 44 bytes (GroupCount at 30, GroupMask at 32), NUMA node 44 (GroupMask
+       at 32), package 44, group 76 (Maximum/ActiveGroupCount at 8, GroupInfo at 32: counts, then the mask at 72) */
+    if (!a[2]) { set_last_error(87); return 0; }
+    uint32_t rel = a[0], n = lp_ncpu(), mask = lp_mask(), need = 0, *len = P(a[2]); int all = rel == 0xffff;
+    if (all || rel == 0) need += 44 * n;
+    if (all || rel == 1) need += 44;
+    if (all || rel == 3) need += 44;
+    if (all || rel == 4) need += 76;
+    if (!a[1] || *len < need) { *len = need; set_last_error(122); return 0; }
+    uint8_t *o = P(a[1]); memset(o, 0, need); uint16_t one = 1;
+    if (all || rel == 0) for (uint32_t i = 0; i < n; i++, o += 44) { uint32_t h[2] = {0, 44}, m = 1u << i; memcpy(o, h, 8); memcpy(o + 30, &one, 2); memcpy(o + 32, &m, 4); }
+    if (all || rel == 1) { uint32_t h[2] = {1, 44}; memcpy(o, h, 8); memcpy(o + 32, &mask, 4); o += 44; }
+    if (all || rel == 3) { uint32_t h[2] = {3, 44}; memcpy(o, h, 8); memcpy(o + 30, &one, 2); memcpy(o + 32, &mask, 4); o += 44; }
+    if (all || rel == 4) { uint32_t h[2] = {4, 76}; memcpy(o, h, 8); memcpy(o + 8, &one, 2); memcpy(o + 10, &one, 2); o[32] = (uint8_t)n; o[33] = (uint8_t)n; memcpy(o + 72, &mask, 4); o += 76; }
+    *len = need; return 1;
+}
 NATIVE(kernel32, SetProcessAffinityMask, 2) { return 1; }
 NATIVE(kernel32, SetProcessWorkingSetSize, 3) { return 1; }
 NATIVE(kernel32, GetProcessTimes, 5) { for (int i = 1; i < 5; i++) memset(P(a[i]), 0, 8); return 1; }
