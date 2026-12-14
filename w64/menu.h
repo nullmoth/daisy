@@ -31,7 +31,7 @@ U(LookupIconIdFromDirectoryEx, int, const uint8_t *g, int ic, int x, int y, uint
 W64(shell32, ExtractIconExW, uint32_t, const uint16_t *f, int i, void **l, void **s, uint32_t n) { return 0; }
 /* ---- cursors */
 static void *g_curs = (void *)32512;
-U(SetCursor, void *, void *c) { void *o = g_curs; if (c == o) return o; g_curs = c; uint64_t k = (uint64_t)c; if (!k || k > 0x10000) k = 32512; on_main(^{ NSCursor *q = k == 32513 ? [NSCursor IBeamCursor] : k == 32515 ? [NSCursor crosshairCursor] : k == 32649 ? [NSCursor pointingHandCursor] : k == 32644 ? [NSCursor resizeLeftRightCursor] : k == 32645 ? [NSCursor resizeUpDownCursor] : k == 32648 ? [NSCursor operationNotAllowedCursor] : k == 32646 ? [NSCursor openHandCursor] : [NSCursor arrowCursor]; [q set]; }); return o; }
+U(SetCursor, void *, void *c) { void *o = g_curs; { int nc = !c; if (nc != g_nocur) { g_nocur = nc; on_main(^{ mouse_apply(); }); } } if (c == o) return o; g_curs = c; uint64_t k = (uint64_t)c; if (!k || k > 0x10000) k = 32512; on_main(^{ NSCursor *q = k == 32513 ? [NSCursor IBeamCursor] : k == 32515 ? [NSCursor crosshairCursor] : k == 32649 ? [NSCursor pointingHandCursor] : k == 32644 ? [NSCursor resizeLeftRightCursor] : k == 32645 ? [NSCursor resizeUpDownCursor] : k == 32648 ? [NSCursor operationNotAllowedCursor] : k == 32646 ? [NSCursor openHandCursor] : [NSCursor arrowCursor]; [q set]; }); return o; }
 U(GetCursor, void *, void) { return g_curs; }
 U(LoadCursorW, void *, void *m, const uint16_t *n) { return !m && (uint64_t)n < 0x10000 ? (void *)n : (void *)32512; }
 U(LoadCursorA, void *, void *m, const char *n) { return !m && (uint64_t)n < 0x10000 ? (void *)n : (void *)32512; }
