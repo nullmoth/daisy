@@ -280,6 +280,23 @@ static void raw_super2(cpu_t *c, uint64_t fn) { (void)fn; super_send(c, c->r[7],
 static void raw_super_stret(cpu_t *c, uint64_t fn) { (void)fn; super_send(c, c->r[6], 0); }
 static void raw_super2_stret(cpu_t *c, uint64_t fn) { (void)fn; super_send(c, c->r[6], 1); }
 
+/* The "fixup" calls some x86-64 compilers emitted (Unity 2018's player has them). The call site passes, where _cmd
+   goes, the address of a pair {function, selector} in the image's __objc_msgrefs section and calls through the
+   pair's first word, which the loader binds to objc_msgSend_fixup (or a sibling). Only x86-64's runtime has those
+   functions and prepares the pairs. Each is the plain message once the selector is read from the pair: its second
+   word is the selector's name in the image until the first call, which makes it the runtime's selector. */
+static SEL ref_sel(uint64_t ref) {
+    uint64_t v = R64(ref + 8);
+    if (m64_in_image(v)) { v = (uint64_t)(uintptr_t)sel_registerName((const char *)(uintptr_t)v); W64(ref + 8, v); }
+    return (SEL)(uintptr_t)v;
+}
+static void raw_send_fixup(cpu_t *c, uint64_t fn) { c->r[6] = (uint64_t)(uintptr_t)ref_sel(c->r[6]); raw_send(c, fn); }
+static void raw_send_fpret_fixup(cpu_t *c, uint64_t fn) { c->r[6] = (uint64_t)(uintptr_t)ref_sel(c->r[6]); raw_send_fpret(c, fn); }
+static void raw_send_fp2ret_fixup(cpu_t *c, uint64_t fn) { c->r[6] = (uint64_t)(uintptr_t)ref_sel(c->r[6]); raw_send_fp2ret(c, fn); }
+static void raw_send_stret_fixup(cpu_t *c, uint64_t fn) { c->r[2] = (uint64_t)(uintptr_t)ref_sel(c->r[2]); raw_send_stret(c, fn); }
+static void raw_super2_fixup(cpu_t *c, uint64_t fn) { c->r[6] = (uint64_t)(uintptr_t)ref_sel(c->r[6]); raw_super2(c, fn); }
+static void raw_super2_stret_fixup(cpu_t *c, uint64_t fn) { c->r[2] = (uint64_t)(uintptr_t)ref_sel(c->r[2]); raw_super2_stret(c, fn); }
+
 /* ---------------------------------------------------------------- the runtime functions that take the program's code */
 /* class_addMethod(cls, sel, imp, types) and class_replaceMethod: the program's function becomes a typed entry */
 static void raw_add_method(cpu_t *c, uint64_t fn) {
@@ -302,6 +319,8 @@ void m64_objc_init(void) {
         {"objc_msgSend", raw_send}, {"objc_msgSend_fpret", raw_send_fpret}, {"objc_msgSend_fp2ret", raw_send_fp2ret},
         {"objc_msgSend_stret", raw_send_stret}, {"objc_msgSendSuper", raw_super}, {"objc_msgSendSuper2", raw_super2},
         {"objc_msgSendSuper_stret", raw_super_stret}, {"objc_msgSendSuper2_stret", raw_super2_stret},
+        {"objc_msgSend_fixup", raw_send_fixup}, {"objc_msgSend_fpret_fixup", raw_send_fpret_fixup}, {"objc_msgSend_fp2ret_fixup", raw_send_fp2ret_fixup},
+        {"objc_msgSend_stret_fixup", raw_send_stret_fixup}, {"objc_msgSendSuper2_fixup", raw_super2_fixup}, {"objc_msgSendSuper2_stret_fixup", raw_super2_stret_fixup},
         {"class_addMethod", raw_add_method}, {"class_replaceMethod", raw_add_method}, {"method_setImplementation", raw_set_imp},
     };
     for (unsigned i = 0; i < sizeof t / sizeof *t; i++) m64_raw_name(t[i].n, t[i].f);

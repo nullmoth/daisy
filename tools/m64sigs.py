@@ -22,12 +22,14 @@ def sdk():
     if not SDK: SDK = subprocess.run(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], capture_output=True, text=True).stdout.strip()
     return SDK
 
+# mach/mach_vm.h is not part of mach/mach.h. mach_vm_map takes three 4-byte arguments on the stack, which arm64 packs
+# and x86-64 does not: called untyped, its max_protection is the unset upper half of a stack word.
 C_HEADERS = ['stdio.h', 'stdlib.h', 'string.h', 'strings.h', 'math.h', 'pthread.h', 'unistd.h', 'fcntl.h', 'sys/stat.h',
              'signal.h', 'setjmp.h', 'time.h', 'sys/time.h', 'dirent.h', 'dlfcn.h', 'errno.h', 'locale.h', 'wchar.h',
              'wctype.h', 'ctype.h', 'sys/mman.h', 'sys/socket.h', 'netdb.h', 'arpa/inet.h', 'sys/types.h', 'stdarg.h',
              'sys/sysctl.h', 'sys/ioctl.h', 'sys/wait.h', 'sys/resource.h', 'sys/select.h', 'poll.h', 'termios.h',
              'pwd.h', 'grp.h', 'glob.h', 'fnmatch.h', 'iconv.h', 'libgen.h', 'syslog.h', 'err.h', 'spawn.h',
-             'mach/mach.h', 'mach/mach_time.h', 'mach-o/dyld.h', 'libkern/OSAtomic.h', 'os/lock.h', 'copyfile.h',
+             'mach/mach.h', 'mach/mach_vm.h', 'mach/mach_time.h', 'mach-o/dyld.h', 'libkern/OSAtomic.h', 'os/lock.h', 'copyfile.h',
              'malloc/malloc.h', 'xlocale.h', 'semaphore.h', 'sched.h', 'utime.h', 'dispatch/dispatch.h',
              'objc/runtime.h', 'objc/message.h', 'Block.h', 'zlib.h',
              'curl/curl.h', 'sqlite3.h', 'bzlib.h']   # the SDK's other /usr/lib libraries: curl's variadic setopt/getinfo
