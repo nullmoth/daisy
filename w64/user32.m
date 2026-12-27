@@ -112,7 +112,8 @@ static void autoclick(void) { static const char *c; static int init; static doub
 static int g_clip, g_letgo, g_cursor_hidden; static volatile int g_owned = 1;
 static void mouse_apply(void) {   /* main thread */
     int own = NSApp.isActive && !g_letgo; if (own != g_owned && getenv("W64_TRACE")) fprintf(stderr, "w64: mouse %s\n", own ? "taken by the game" : "given back"); g_owned = own;
-    CGAssociateMouseAndMouseCursorPosition(!(own && g_clip));
+    /* Only decouple cursor position when raw mouse input is active; ClipCursor alone (RTS/2D games) needs normal cursor motion. */
+    CGAssociateMouseAndMouseCursorPosition(!(own && g_clip && (g_raw & 1)));
     int hide = own && g_hide; if (hide != g_cursor_hidden) { if (hide) [NSCursor hide]; else [NSCursor unhide]; g_cursor_hidden = hide; }
 }
 static void mouse_watch(void) {   /* main thread, once */

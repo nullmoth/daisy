@@ -11,7 +11,17 @@ static int trace(void) { static int t = -1; if (t < 0) t = getenv("W64_TRACE") !
 static w64win *top(w64win *w) { while (w->parent) w = w->parent; return w; }
 void *w64_top(void *w) { return top(w); }
 void w64_client_size(void *p, int *a, int *b) { w64win *w = p; *a = w->rw; *b = w->rh; }
-NSView *w64_view(void *h) { w64win *w = W(h); return w && w->win ? w->win.contentView : nil; }
+static void mkns(w64win *o, uint32_t style, uint32_t ex, int x, int y, int w, int h);
+NSView *w64_view(void *h) {
+    w64win *w = W(h);
+    if (!w) return nil;
+    w = top(w);
+    if (w->lazy && !w->win) {
+        w->lazy = 0;
+        mkns(w, w->lstyle, w->ex, w->lx, w->ly, w->lw, w->lh);
+    }
+    return w->win ? w->win.contentView : nil;
+}
 struct gdc; NSView *w64_dc_view(void *dc);   /* the window a device context draws on (OpenGL: w64/wgl.m) */
 #define SBW 16
 static void inset(w64win *w, int *l, int *t, int *r, int *b) { int e = 0; if (w->parent) { if (w->ex & 0x200) e = 2; else if (w->style & 0x800000) e = 1; } *l = *t = *r = *b = e; if (w->sbon[1] && (w->style & 0x200000)) *r += SBW; if (w->sbon[0] && (w->style & 0x100000)) *b += SBW; }

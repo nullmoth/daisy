@@ -385,6 +385,8 @@ uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint
     else { nel = fvf_decl(s->fvf, el); layout_id = 0x80000000u | s->fvf; }
     if (!nel) { static int w; if (!w++) fprintf(stderr, "d3d: draw with no vertex layout\n"); return D3D_OK; }
     res *vs = R(s->vs), *ps = R(s->ps);
+    /* D3D9 ignores any bound vertex shader when the vertex declaration uses pre-transformed POSITIONT. */
+    for (int e = 0; e < nel; e++) if (el[e].usage == 9 && el[e].index == 0) { vs = 0; break; }
     pkey k; memset(&k, 0, sizeof k);
     k.vs = vs ? vs->sh_id : 0; k.ps = ps ? ps->sh_id : 0; k.layout_id = layout_id;
     uint32_t inst = 1;
