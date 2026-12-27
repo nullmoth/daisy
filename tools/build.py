@@ -190,9 +190,13 @@ def gui_mode(paths):
 def steam_ok(jobs):
     """a Steam game gets the bridge; its tables are made on this Mac from Valve's own download (tools/steam_sdk.py)"""
     if not any(os.path.basename(j[0]).lower() == 'steam_api.dll' for j in jobs): return False
-    r = subprocess.run([sys.executable, '-I', '-B', '-B', os.path.join(HERE, 'tools', 'steam_sdk.py'), HERE], capture_output=True, text=True)
-    print('steam bridge:', (r.stdout.strip() or r.stderr.strip() or 'FAILED: no answer').splitlines()[-1])
-    return r.returncode == 0
+    r = subprocess.run([sys.executable, '-I', '-B', os.path.join(HERE, 'tools', 'steam_sdk.py'), HERE], capture_output=True, text=True)
+    out = '\n'.join(s for s in (r.stdout.strip(), r.stderr.strip()) if s)
+    if r.returncode:
+        detail = out or f'FAILED: steam_sdk.py exited with code {r.returncode}'
+        raise SystemExit(f'steam bridge: {detail}')
+    print('steam bridge:', (out or 'OK').splitlines()[-1], flush=True)
+    return True
 
 
 # libraries the 32-bit window layer implements (w64/*.m in DAISY_W32 mode); their argument sizes go in every build
