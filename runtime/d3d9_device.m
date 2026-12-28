@@ -348,7 +348,20 @@ COM(IDirect3D9, CreateDevice, 7) {
 }
 
 #define DEV device *d = g_dev; (void)d
-COM(IDirect3DDevice9, QueryInterface, 3) { PUTOBJ(a[2], a[0]); return 0; }
+static const uint8_t IID_IUnknown_d3d[16] = {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46};
+static const uint8_t IID_IDirect3DDevice9[16] = {0x96,0x3B,0x22,0xD0,0x7A,0xBF,0xFD,0x43,0x92,0xBD,0xA4,0x3B,0x0D,0x82,0xB9,0xEB};
+COM(IDirect3DDevice9, QueryInterface, 3) {
+    /* Only answer IUnknown and IDirect3DDevice9: d3dx9 probes for IDirect3DDevice9Ex here, and if that succeeds
+       it rejects D3DPOOL_MANAGED textures with D3DERR_INVALIDCALL (AoK HD's blend textures). */
+    const void *iid = a[1] ? P(a[1]) : 0;
+    if (!iid || (memcmp(iid, IID_IUnknown_d3d, 16) && memcmp(iid, IID_IDirect3DDevice9, 16))) {
+        if (a[2]) PUTOBJ(a[2], 0);
+        return E_NOINTERFACE;
+    }
+    if (a[2]) PUTOBJ(a[2], a[0]);
+    ((uint32_t *)P(a[0]))[CO_REF]++;
+    return 0;
+}
 COM(IDirect3DDevice9, AddRef, 1) { return ++((uint32_t *)P(a[0]))[CO_REF]; }
 COM(IDirect3DDevice9, Release, 1) { uint32_t *o = P(a[0]); return o[CO_REF] ? --o[CO_REF] : 0; }
 COM(IDirect3DDevice9, TestCooperativeLevel, 1) { return D3D_OK; }
