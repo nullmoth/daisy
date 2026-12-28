@@ -59,6 +59,16 @@ gobj *w64_uifont(void) { return w64_stock(17); }
 static gobj *bmp(int w, int h, int bpp) { gobj *o = g_one(1); o->w = w; o->h = h; o->bpp = bpp; o->stride = ((abs(w) * bpp + 31) / 32) * 4; o->bits = calloc((size_t)o->stride * abs(h) + 16, 1); o->own = 1; if (bpp == 1) o->pal[1] = 0xffffff; return o; }
 gdc *w64_dc(void *win, gobj *vis, int ox, int oy) { gdc *d = calloc(1, sizeof *d); d->kind = 9; d->win = win; d->vis = vis; d->ox = ox; d->oy = oy; d->bk = 0xffffff; d->bkmode = 2; d->rop = 13; d->br = w64_stock(0); d->pen = w64_stock(7); d->dcb = 0xffffff; reff(d); return d; }
 void w64_dc_free(gdc *d) { if (!OK(d) || d->kind != 9) return; if (d->dirty && d->win) w64_surface_dirty(w64_top(d->win)); while (d->saved) { gdc *s = d->saved; d->saved = s->saved; w64_rg_free(s->clip); free(s); } w64_rg_free(d->vis); w64_rg_free(d->clip); w64_rg_free(d->eff); d->kind = 0; free(d); }
+void *w64_surface_dc(void *bits, int w, int h, int stride) {
+    gobj *b = g_one(1); b->w = w; b->h = -h; b->bpp = 32; b->stride = stride; b->bits = bits; b->own = 0;
+    gdc *d = w64_dc(0, 0, 0, 0); d->bmp = b; return d;
+}
+void w64_surface_dc_free(void *p) {
+    gdc *d = p; if (!OK(d) || d->kind != 9) return;
+    gobj *b = d->bmp; d->bmp = 0;
+    if (OK(b) && live_take(b)) { b->kind = 0; free(b); }
+    w64_dc_free(d);
+}
 G(CreateDCW, void *, void *a, void *b, void *c, void *e) { return w64_dc(0, 0, 0, 0); }
 G(CreateDCA, void *, void *a, void *b, void *c, void *e) { return w64_dc(0, 0, 0, 0); }
 G(CreateICW, void *, void *a, void *b, void *c, void *e) { return w64_dc(0, 0, 0, 0); }

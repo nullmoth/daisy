@@ -568,8 +568,51 @@ COM(D3DSurface, GetContainer, 3) {
 COM(D3DSurface, GetDesc, 2) { res *s = R(a[0]); uint32_t *o = P(a[1]); o[0] = s->fmt; o[1] = 1; o[2] = s->usage; o[3] = s->pool; o[4] = 0; o[5] = 0; o[6] = s->w; o[7] = s->h; return 0; }
 COM(D3DSurface, LockRect, 4) { res *s = R(a[0]); s->locked_off = a[3]; return lock_rect(s->parent, s->level, s->face, a[1], a[2]); }
 COM(D3DSurface, UnlockRect, 1) { @autoreleasepool { res *s = R(a[0]); if (!(s->locked_off & 0x10)) upload_sub(g_dev, s->parent, s->level, s->face); return 0; } }
-COM(D3DSurface, GetDC, 2) { *(uint32_t *)P(a[1]) = 0x00060001; return 0; }
-COM(D3DSurface, ReleaseDC, 2) { return 0; }
+__attribute__((weak)) void *w64_surface_dc(void *bits, int w, int h, int stride);
+__attribute__((weak)) void w64_surface_dc_free(void *dc);
+COM(D3DSurface, GetDC, 2) {
+    @autoreleasepool {
+        res *s = R(a[0]);
+        if (w64_surface_dc && s && s->parent && s->fi && s->fi->bpp == 4 && !s->fi->cv && !s->fi->depth) {
+            uint32_t pitch = 0;
+            uint8_t *bits = lock_sub(g_dev, s->parent, s->level, s->face, &pitch, 0);
+            if (bits) {
+                uint32_t bytes = pitch * s->h;
+                free(s->dc_snap);
+                s->dc_snap = malloc(bytes);
+                s->dc_bytes = s->dc_snap ? bytes : 0;
+                if (s->dc_snap) memcpy(s->dc_snap, bits, bytes);
+                if (s->dc) w64_surface_dc_free(s->dc);
+                s->dc = w64_surface_dc(bits, (int)s->w, (int)s->h, (int)pitch);
+                if (s->dc) { PUTPTR(a[1], s->dc); return D3D_OK; }
+            }
+        }
+        *(uint32_t *)P(a[1]) = 0x00060001;
+        return D3D_OK;
+    }
+}
+COM(D3DSurface, ReleaseDC, 2) {
+    @autoreleasepool {
+        res *s = R(a[0]);
+        if (s && s->dc) {
+            if (w64_surface_dc_free) w64_surface_dc_free(s->dc);
+            s->dc = 0;
+            if (s->parent) {
+                uint32_t idx = s->face * s->parent->levels + s->level;
+                uint8_t *bits = s->parent->shadow[idx];
+                if (bits && s->dc_snap) {
+                    /* Match Windows GDI alpha-zeroing on pixels drawn into the surface while keeping untouched mask alpha intact. */
+                    uint32_t *cur = (uint32_t *)bits, *old = (uint32_t *)s->dc_snap;
+                    uint32_t n = s->dc_bytes / 4;
+                    for (uint32_t i = 0; i < n; i++) if (cur[i] != old[i]) cur[i] &= 0x00ffffffu;
+                }
+                free(s->dc_snap); s->dc_snap = 0; s->dc_bytes = 0;
+                upload_sub(g_dev, s->parent, s->level, s->face);
+            }
+        }
+        return D3D_OK;
+    }
+}
 
 static uint32_t buf_lock(res *b, uint32_t off, gp pp, uint32_t flags) {
     device *d = g_dev;

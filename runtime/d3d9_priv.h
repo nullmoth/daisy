@@ -33,6 +33,7 @@ struct res {
     uint32_t *code; uint32_t ncode; shader_info_t info; uint32_t sh_id;
     uint32_t qtype; uint64_t qsubmit; uint32_t qissued;
     void *sb;
+    void *dc; uint8_t *dc_snap; uint32_t dc_bytes;
 };
 static inline res *R(uint32_t obj) { if (!obj) return 0; uint64_t p; memcpy(&p, (uint32_t *)P(obj) + CO_RES, 8); return (res *)(uintptr_t)p; }
 
