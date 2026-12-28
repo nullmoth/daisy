@@ -587,6 +587,27 @@ class Rewriter:
                 for op in ins.operands:
                     if op.type == X.X86_OP_MEM and op.mem.disp and (op.mem.disp & 0xffffffff) == pe.u32(r + ins.disp_offset):
                         self.data_targets.add((op.mem.disp & 0xffffffff) - pe.base)
+        # an address loaded into a register (mov reg, imm) and dereferenced as data ([reg], [reg + ...]) before the
+        # register is overwritten is also data (e.g. a lookup table embedded in .text, such as AoK HD's deflate table)
+        order = sorted(self.insns)
+        for k, r in enumerate(order):
+            ins = self.insns[r]
+            if ins.mnemonic != 'mov' or not ins.imm_offset or r + ins.imm_offset not in pe.relocs: continue
+            ops = ins.operands
+            if len(ops) != 2 or ops[0].type != X.X86_OP_REG or ops[1].type != X.X86_OP_IMM: continue
+            t = (pe.u32(r + ins.imm_offset) or 0) - pe.base
+            if not pe.is_exec(t) or t in self.data_targets: continue
+            reg = ops[0].reg
+            for j in order[k + 1:k + 16]:
+                q = self.insns[j]; qm = flow_mn(q.mnemonic)
+                if qm in ('ret', 'jmp', 'int3', 'hlt', 'ud2'): break
+                if qm == 'call' and reg in (X.X86_REG_EAX, X.X86_REG_ECX, X.X86_REG_EDX): break
+                if qm not in ('lea', 'call', 'jmp'):
+                    if any(o.type == X.X86_OP_MEM and (o.mem.base == reg or o.mem.index == reg) for o in q.operands):
+                        self.data_targets.add(t); break
+                if q.operands and q.operands[0].type == X.X86_OP_REG and q.operands[0].reg == reg \
+                        and qm in ('mov', 'lea', 'pop', 'xor', 'movzx', 'movsx'):
+                    break
         # a relocation target that itself begins with a relocated pointer is a pointer table, never code: no instruction
         # starts with a 4-byte address. msvcp140 keeps its vtables in .text; std::locale's was decoded as code, its
         # address became the rewritten code's, and the first virtual call read code bytes as a pointer.
