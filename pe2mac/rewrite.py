@@ -399,10 +399,15 @@ class Rewriter:
                     elif q.mnemonic == 'cmp' and len(qo) == 2 and qo[0].type == X.X86_OP_REG and qo[0].reg == m.index:
                         if qo[1].type == X.X86_OP_IMM: bound = qo[1].imm + 1
                         elif qo[1].type == X.X86_OP_REG and qo[1].reg in consts: bound = consts[qo[1].reg] + 1
+                step = -4 if any(q.mnemonic == 'neg' and len(q.operands) == 1 and q.operands[0].type == X.X86_OP_REG
+                                 and q.operands[0].reg == m.index for q in back[-3:]) else 4
                 n = bound if bound and 0 < bound <= 4096 else 1024
                 for e in range(n):
-                    v = pe.u32(tab + 4 * e)
-                    if v is None or not pe.is_exec(v - pe.base):
+                    ent = tab + step * e
+                    if step < 0 and any(ent - k in self.insns and ent < (ent - k) + self.insns[ent - k].size for k in range(16)):
+                        break
+                    v = pe.u32(ent)
+                    if v is None or not pe.is_exec(v - pe.base) or (step < 0 and abs((v - pe.base) - r) > 0x10000):
                         if bound: continue   # an entry for a value the guard rules out can be anything
                         break
                     new.add(v - pe.base)
