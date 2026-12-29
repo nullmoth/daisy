@@ -41,7 +41,9 @@ NATIVE(kernel32, HeapWalk, 2) { set_last_error(259); return 0; }
 NATIVE(kernel32, LocalAlloc, 2) { return A32(lo_alloc(a[1], a[0] & 0x40)); }
 NATIVE(kernel32, LocalFree, 1) { lo_free(P(a[0])); return 0; }
 NATIVE(kernel32, GlobalAlloc, 2) { return A32(lo_alloc(a[1], a[0] & 0x40)); }
+NATIVE(kernel32, GlobalReAlloc, 3) { if (a[2] & 0x80) return a[0]; return A32(lo_realloc(P(a[0]), a[1], a[2] & 0x40)); }
 NATIVE(kernel32, GlobalFree, 1) { lo_free(P(a[0])); return 0; }
+NATIVE(kernel32, GlobalHandle, 1) { return a[0]; }
 NATIVE(kernel32, GlobalLock, 1) { return a[0]; }
 NATIVE(kernel32, GlobalUnlock, 1) { return 1; }
 
