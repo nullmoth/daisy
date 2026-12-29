@@ -540,6 +540,43 @@ class Rewriter:
         for c in self.eh_pads(): self.entries.add(c)
         if not pe.relocs:
             self.switch_tables()
+            # Without relocations, code-pointer immediates inside .text (e.g. `push dtor` for MSVC __ehvec_dtor,
+            # `mov reg, callback`) are never seen in the data-section scan above. Harvest them from decoded
+            # push/mov instructions and validate them the same way as data-section candidates.
+            seen_imm = set()
+            for _ in range(4):
+                imm_cands = set()
+                for r, ins in self.insns.items():
+                    if not ins.imm_offset or ins.imm_offset + 4 > ins.size: continue
+                    if ins.mnemonic not in ('push', 'mov'): continue
+                    v = pe.u32(r + ins.imm_offset)
+                    if v is None: continue
+                    c = v - pe.base
+                    if c not in seen_imm and pe.is_exec(c) and not pe.is_string_literal(c) and c not in self.data_targets:
+                        imm_cands.add(c)
+                if not imm_cands:
+                    break
+                seen_imm.update(imm_cands)
+                progress = False
+                for c in sorted(imm_cands):
+                    if c in self.insns:
+                        self.entries.add(c)
+                        continue
+                    new = self.decode_from(c, speculative=True)
+                    if new is not None:
+                        self.commit(new); self.entries.add(c); kept += 1; progress = True
+                        continue
+                    o = pe.off(c)
+                    if o:
+                        padded = b[o - 1] == 0xcc and c % 16 == 0
+                        if (padded or any(b.startswith(h, o) for h in heads)) and (b[o - 1] in (0xcc, 0x90, 0xc3) or o >= 3 and b[o - 3] == 0xc2):
+                            self.commit(self.decode_from(c)); self.entries.add(c); kept += 1; progress = True
+                while self.pending_calls:
+                    todo = sorted(self.pending_calls - set(self.insns)); self.pending_calls = set()
+                    for d in todo:
+                        self.commit(self.decode_from(d)); self.entries.add(d); progress = True
+                if not progress:
+                    break
         else:
             self.relocated_switch_tables()
         # any address a relocation points at that ended up decoded (switch-table targets, callbacks found late)
