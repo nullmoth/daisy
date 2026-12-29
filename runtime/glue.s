@@ -30,12 +30,13 @@ _pe2_call_game:
 2:  lea r11, [rip + 3f]
     lea esp, [esp - 4]
     mov dword ptr [esp], r11d
-    # record {native rsp, game esp} in the TEB call chain (TEB+0x1000: count, entries of 16 bytes at +0x1008)
+    # record {native rsp, game esp, game stacktop} in the TEB call chain (TEB+0x1000: count, entries of 16 bytes at +0x1008)
     mov eax, dword ptr [r15 + 0x1000]
     mov r11d, eax
     shl r11, 4
     mov qword ptr [r15 + r11 + 0x1008], r13
     mov dword ptr [r15 + r11 + 0x1010], esp
+    mov dword ptr [r15 + r11 + 0x1014], ecx
     inc eax
     mov dword ptr [r15 + 0x1000], eax
     xor ebx, ebx
@@ -48,7 +49,7 @@ _pe2_call_game:
     jmp r12
 3:  # An exception handler can jump out of a callback past native frames (a C++ catch, a Delphi except block), so
     # the chain can hold abandoned entries both above and below this call's. This call's entry is the one whose game
-    # esp (recorded with the return address pushed) is the current esp - 4; it and everything above it are popped.
+    # esp matches: esp - 4 for cdecl (callee left args) or stacktop for stdcall (callee popped 4*nargs).
     mov r10d, dword ptr [r15 + 0x1000]
     lea r9d, [esp - 4]
 4:  test r10d, r10d
@@ -57,6 +58,8 @@ _pe2_call_game:
     mov r11d, r10d
     shl r11, 4
     cmp dword ptr [r15 + r11 + 0x1010], r9d
+    je 5f
+    cmp dword ptr [r15 + r11 + 0x1014], esp
     jne 4b
     jmp 5f
 6:  mov r10d, dword ptr [r15 + 0x1000]   # no entry matches (should not happen): the top one, as before
