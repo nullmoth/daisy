@@ -472,6 +472,7 @@ NATIVE(ddsimpl, Blt, 6) {
         for (int y = dr.t < 0 ? 0 : dr.t; y < dr.b && y < d->h; y++) for (int x = dr.l < 0 ? 0 : dr.l; x < dr.r && x < d->w; x++) put_px(d, x, y, c);
     } else if (a[2]) {
         ddsurf *s = S(a[2]); rc sr; if (!s->px || !rect_of(s, a[3], &sr)) return DD_OK;
+        if (a[3]) fs_adjust_rect(s, &sr);
         int key = 0; uint32_t klo = 0, khi = 0;
         if ((fl & 0x10000) && fx) { key = 1; klo = fx[23]; khi = fx[24]; }                 /* KEYSRCOVERRIDE */
         else if ((fl & 0x8000) && s->has_srckey) { key = 1; klo = s->srckey_lo; khi = s->srckey_hi; }   /* KEYSRC */
@@ -486,6 +487,7 @@ NATIVE(ddsimpl, BltBatch, 4) { return DDERR_UNSUPPORTED; }
 NATIVE(ddsimpl, BltFast, 6) {
     ddsurf *d = S(a[0]), *s = S(a[3]); if (!d->px || !s->px) return DDERR_GENERIC;
     rc sr; if (!rect_of(s, a[4], &sr)) return DD_OK;
+    if (a[4]) fs_adjust_rect(s, &sr);
     rc dr = {(int)a[1], (int)a[2], (int)a[1] + sr.r - sr.l, (int)a[2] + sr.b - sr.t};
     fs_adjust_rect(d, &dr);
     int key = (a[5] & 1) && s->has_srckey;
