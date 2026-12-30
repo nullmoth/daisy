@@ -98,7 +98,7 @@ typedef struct ddsurf {
     uint32_t uniq;
 } ddsurf;
 typedef struct dddev {
-    ddobj o; uint32_t hwnd, coop; int mw, mh, mbpp, mode_set;
+    ddobj o; uint32_t hwnd, coop; int mw, mh, mbpp, mode_set, fs_desk_coords;
     ddsurf *primary;
     /* showing frames */
     CALayer *ly; NSView *view; IOSurfaceRef ring[3]; int rw, rh, rcur; uint64_t last_show; int dirty;
@@ -446,11 +446,27 @@ static void blit(ddsurf *d, rc dr, ddsurf *s, rc sr, int key, uint32_t klo, uint
         }
     }
 }
+/* some fullscreen DirectDraw games (e.g. Heroes III) still add ClientToScreen(hwnd) to primary rects, assuming the
+   fullscreen window sits at (0, 0); on macOS the window may sit below the menu bar or at a saved offset. Detect that
+   once a primary rect overflows the display mode and shift subsequent primary rects back into surface coordinates. */
+static void fs_adjust_rect(ddsurf *d, rc *dr) {
+    if (!d->primary || !d->dd || !(d->dd->coop & 0x11)) return;
+    uint32_t hw = d->clip && d->clip->hwnd ? d->clip->hwnd : d->dd->hwnd;
+    if (!hw) return;
+    int ox = 0, oy = 0; client_origin(hw, &ox, &oy);
+    if (!ox && !oy) return;
+    if (!d->dd->fs_desk_coords) {
+        if ((dr->r > d->w || dr->b > d->h) && dr->l >= ox && dr->t >= oy) d->dd->fs_desk_coords = 1;
+        else return;
+    }
+    dr->l -= ox; dr->t -= oy; dr->r -= ox; dr->b -= oy;
+}
 /* where a blit onto a windowed game's primary lands: the program gives desktop coordinates already */
 NATIVE(ddsimpl, Blt, 6) {
     ddsurf *d = S(a[0]); if (!d->px) return DDERR_GENERIC;
     uint32_t fl = a[4]; const uint32_t *fx = P(a[5]); rc dr;
     if (!rect_of(d, a[1], &dr)) return DD_OK;
+    if (a[1]) fs_adjust_rect(d, &dr);
     if (fl & 0x400) {                                   /* DDBLT_COLORFILL */
         uint32_t c = fx ? fx[20] : 0;
         for (int y = dr.t < 0 ? 0 : dr.t; y < dr.b && y < d->h; y++) for (int x = dr.l < 0 ? 0 : dr.l; x < dr.r && x < d->w; x++) put_px(d, x, y, c);
@@ -471,6 +487,7 @@ NATIVE(ddsimpl, BltFast, 6) {
     ddsurf *d = S(a[0]), *s = S(a[3]); if (!d->px || !s->px) return DDERR_GENERIC;
     rc sr; if (!rect_of(s, a[4], &sr)) return DD_OK;
     rc dr = {(int)a[1], (int)a[2], (int)a[1] + sr.r - sr.l, (int)a[2] + sr.b - sr.t};
+    fs_adjust_rect(d, &dr);
     int key = (a[5] & 1) && s->has_srckey;
     blit(d, dr, s, sr, key, s->srckey_lo, s->srckey_hi < s->srckey_lo ? s->srckey_lo : s->srckey_hi, 0, 0);
     if (d->primary) touched(d);
@@ -552,7 +569,11 @@ NATIVE(ddsimpl, Lock, 5) {
     ddsurf *s = S(a[0]); uint8_t *ds = P(a[2]); if (!ds || !s->px) return DDERR_INVALIDPARAMS;
     fill_desc(s, ds, VER(a[0]) >= 3); ((uint32_t *)ds)[1] |= 0x800;   /* LPSURFACE */
     rc r; uint8_t *p = s->px;
-    if (a[1] && rect_of(s, a[1], &r)) p += r.t * s->pitch + r.l * (s->bpp / 8);
+    if (a[1] && rect_of(s, a[1], &r)) {
+        fs_adjust_rect(s, &r);
+        if (r.l < 0) r.l = 0; if (r.t < 0) r.t = 0;
+        p += r.t * s->pitch + r.l * (s->bpp / 8);
+    }
     ((uint32_t *)ds)[9] = A32(p);
     return DD_OK;
 }
