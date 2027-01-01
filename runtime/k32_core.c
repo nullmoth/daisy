@@ -897,15 +897,90 @@ NATIVE(kernel32, GetStringTypeW, 4) {
     for (int32_t i = 0; i < n; i++) o[i] = a[0] == 1 ? ctype1(s[i]) : 0;
     return 1;
 }
+static void fill_local_st(uint16_t st[8]) {
+    struct timeval tv; gettimeofday(&tv, 0);
+    struct tm tm; localtime_r(&tv.tv_sec, &tm);
+    st[0] = (uint16_t)(tm.tm_year + 1900); st[1] = (uint16_t)(tm.tm_mon + 1);
+    st[2] = (uint16_t)tm.tm_wday; st[3] = (uint16_t)tm.tm_mday;
+    st[4] = (uint16_t)tm.tm_hour; st[5] = (uint16_t)tm.tm_min;
+    st[6] = (uint16_t)tm.tm_sec; st[7] = (uint16_t)(tv.tv_usec / 1000);
+}
+static int fmt_append(char *out, size_t cap, size_t *pos, const char *s) {
+    for (; *s; s++) { if (*pos + 1 < cap) out[*pos] = *s; (*pos)++; }
+    return 0;
+}
+static int fmt_datetime(const uint16_t st[8], const char *fmt, int is_time, char *out, size_t cap) {
+    static const char *mon_s[] = {"", "Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"};
+    static const char *mon_l[] = {"", "January","February","March","April","May","June","July","August","September","October","November","December"};
+    static const char *day_s[] = {"Sun","Mon","Tue","Wed","Thu","Fri","Sat"};
+    static const char *day_l[] = {"Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"};
+    size_t pos = 0; char tmp[32];
+    for (const char *p = fmt; *p; ) {
+        if (*p == '\'') {
+            p++;
+            if (*p == '\'') { tmp[0] = '\''; tmp[1] = 0; fmt_append(out, cap, &pos, tmp); p++; continue; }
+            while (*p && *p != '\'') { tmp[0] = *p++; tmp[1] = 0; fmt_append(out, cap, &pos, tmp); }
+            if (*p == '\'') p++;
+            continue;
+        }
+        char c = *p; int n = 0; while (p[n] == c) n++;
+        if (!is_time && c == 'y') {
+            if (n >= 4) snprintf(tmp, sizeof tmp, "%04u", st[0]);
+            else if (n == 2) snprintf(tmp, sizeof tmp, "%02u", st[0] % 100);
+            else snprintf(tmp, sizeof tmp, "%u", st[0] % 100);
+            fmt_append(out, cap, &pos, tmp); p += n; continue;
+        }
+        if (!is_time && c == 'M') {
+            uint16_t m = st[1] >= 1 && st[1] <= 12 ? st[1] : 1;
+            if (n >= 4) fmt_append(out, cap, &pos, mon_l[m]);
+            else if (n == 3) fmt_append(out, cap, &pos, mon_s[m]);
+            else { snprintf(tmp, sizeof tmp, n == 2 ? "%02u" : "%u", m); fmt_append(out, cap, &pos, tmp); }
+            p += n; continue;
+        }
+        if (!is_time && c == 'd') {
+            uint16_t wd = st[2] < 7 ? st[2] : 0;
+            if (n >= 4) fmt_append(out, cap, &pos, day_l[wd]);
+            else if (n == 3) fmt_append(out, cap, &pos, day_s[wd]);
+            else { snprintf(tmp, sizeof tmp, n == 2 ? "%02u" : "%u", st[3]); fmt_append(out, cap, &pos, tmp); }
+            p += n; continue;
+        }
+        if (is_time && (c == 'H' || c == 'h')) {
+            uint16_t h = st[4]; if (c == 'h') { h %= 12; if (!h) h = 12; }
+            snprintf(tmp, sizeof tmp, n >= 2 ? "%02u" : "%u", h);
+            fmt_append(out, cap, &pos, tmp); p += n; continue;
+        }
+        if (is_time && c == 'm') {
+            snprintf(tmp, sizeof tmp, n >= 2 ? "%02u" : "%u", st[5]);
+            fmt_append(out, cap, &pos, tmp); p += n; continue;
+        }
+        if (is_time && c == 's') {
+            snprintf(tmp, sizeof tmp, n >= 2 ? "%02u" : "%u", st[6]);
+            fmt_append(out, cap, &pos, tmp); p += n; continue;
+        }
+        if (is_time && c == 't') {
+            fmt_append(out, cap, &pos, n >= 2 ? (st[4] < 12 ? "AM" : "PM") : (st[4] < 12 ? "A" : "P"));
+            p += n; continue;
+        }
+        tmp[0] = *p++; tmp[1] = 0; fmt_append(out, cap, &pos, tmp);
+    }
+    if (cap) out[pos < cap ? pos : cap - 1] = 0;
+    return (int)pos + 1;
+}
 NATIVE(kernel32, GetDateFormatA, 6) {
-    uint16_t st[8]; if (a[2]) memcpy(st, P(a[2]), 16); else { uint32_t p[1] = {A32(st)}; n_kernel32_GetLocalTime(p); }
-    char t[32]; int k = snprintf(t, sizeof t, "%u/%u/%u", st[1], st[3], st[0]) + 1;
-    if (!a[5]) return k; snprintf(P(a[4]), a[5], "%s", t); return k;
+    uint16_t st[8]; if (a[2]) memcpy(st, P(a[2]), 16); else fill_local_st(st);
+    const char *fmt = a[3] ? (const char *)P(a[3]) : ((a[1] & 2) ? "dddd, MMMM dd, yyyy" : "M/d/yyyy");
+    char t[128]; int k = fmt_datetime(st, fmt, 0, t, sizeof t);
+    if (!a[5]) return k;
+    if ((int)a[5] < k) { set_last_error(122); return 0; }
+    memcpy(P(a[4]), t, (size_t)k); return k;
 }
 NATIVE(kernel32, GetTimeFormatA, 6) {
-    uint16_t st[8]; if (a[2]) memcpy(st, P(a[2]), 16); else { uint32_t p[1] = {A32(st)}; n_kernel32_GetLocalTime(p); }
-    char t[32]; int k = snprintf(t, sizeof t, "%02u:%02u:%02u", st[4], st[5], st[6]) + 1;
-    if (!a[5]) return k; snprintf(P(a[4]), a[5], "%s", t); return k;
+    uint16_t st[8]; if (a[2]) memcpy(st, P(a[2]), 16); else fill_local_st(st);
+    const char *fmt = a[3] ? (const char *)P(a[3]) : "HH:mm:ss";
+    char t[128]; int k = fmt_datetime(st, fmt, 1, t, sizeof t);
+    if (!a[5]) return k;
+    if ((int)a[5] < k) { set_last_error(122); return 0; }
+    memcpy(P(a[4]), t, (size_t)k); return k;
 }
 
 /* ---------------- smaller kernel32 pieces ---------------- */
