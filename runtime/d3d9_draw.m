@@ -369,7 +369,7 @@ static MTLPrimitiveType mprim(uint32_t prim) {
     switch (prim) { case 1: return MTLPrimitiveTypePoint; case 2: return MTLPrimitiveTypeLine; case 3: return MTLPrimitiveTypeLineStrip; case 5: return MTLPrimitiveTypeTriangleStrip; default: return MTLPrimitiveTypeTriangle; }
 }
 
-uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint32_t base, uint32_t min_index, uint32_t num_verts,
+static uint32_t draw_common_locked(device *d, uint32_t prim, uint32_t count, int indexed, uint32_t base, uint32_t min_index, uint32_t num_verts,
                      uint32_t start, const void *up_vb, uint32_t up_stride, const void *up_ib, uint32_t up_ifmt) {
     (void)min_index; (void)num_verts;
     if (!count || prim < 1 || prim > 6) return D3D_OK;
@@ -638,6 +638,14 @@ uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint
                    instanceCount:inst baseVertex:up_ib ? 0 : base baseInstance:0];
     }
     return D3D_OK;
+}
+
+uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint32_t base, uint32_t min_index, uint32_t num_verts,
+                     uint32_t start, const void *up_vb, uint32_t up_stride, const void *up_ib, uint32_t up_ifmt) {
+    d3d_lock(d);
+    uint32_t r = draw_common_locked(d, prim, count, indexed, base, min_index, num_verts, start, up_vb, up_stride, up_ib, up_ifmt);
+    d3d_unlock(d);
+    return r;
 }
 
 COM(IDirect3DDevice9, DrawPrimitive, 4) { return draw_common(g_dev, a[1], a[3], 0, a[2], 0, 0, 0, 0, 0, 0, 0); }

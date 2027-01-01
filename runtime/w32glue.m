@@ -770,7 +770,7 @@ CAMetalLayer *pe2_window_layer(uint32_t h) {
     NSView *v = w64_view(P(h)); if (!v) return nil;
     __block CAMetalLayer *ly = nil;
     void (^b)(void) = ^{ if ([v.layer isKindOfClass:[CAMetalLayer class]]) { ly = (CAMetalLayer *)v.layer; return; } ly = [CAMetalLayer layer];
-        [CATransaction begin]; [CATransaction setDisableActions:YES]; v.layer = ly; v.wantsLayer = YES; [CATransaction commit]; };
+        [CATransaction begin]; [CATransaction setDisableActions:YES]; ly.opaque = YES; v.layer = ly; v.wantsLayer = YES; [CATransaction commit]; [CATransaction flush]; };
     if (pthread_main_np()) b(); else dispatch_sync(dispatch_get_main_queue(), b);
     return ly;
 }

@@ -3,6 +3,7 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/CATransaction.h>
+#include <pthread.h>
 #include "pe2.h"
 #include "d3d9_shader.h"
 #include <stdatomic.h>
@@ -90,8 +91,12 @@ typedef struct {
     backing *free_bk;
     uint32_t swap;
     uint64_t draws;
+    uint32_t up_bytes, up_count;
+    pthread_mutex_t mu;
 } device;
 extern device *g_dev;
+static inline void d3d_lock(device *d) { if (d) pthread_mutex_lock(&d->mu); }
+static inline void d3d_unlock(device *d) { if (d) pthread_mutex_unlock(&d->mu); }
 
 void cmd_begin(device *d);
 void enc_end(device *d);
