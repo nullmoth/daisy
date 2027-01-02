@@ -10,12 +10,12 @@ typedef WINAPI64 int64_t (*wndproc)(void *, uint32_t, uint64_t, int64_t);
 typedef struct { void *h; uint32_t m, pad; uint64_t w; int64_t l; uint32_t t; int32_t x, y; } msg64;
 typedef struct { int min, max, page, pos, track, drag; } sbar; struct gobj; struct gdc;
 typedef struct w64win { uint32_t magic; NSWindow *win; wndproc proc; int lcw, lch, lcset;   /* lc*: the client size the last WM_SIZE said */ uint32_t style, ex, cs; char cls[64]; int shown; uint32_t tid; int msgonly; struct w64win *parent, *owner, *kid, *next, *lastf; int rx, ry, rw, rh; uint16_t *t16; uint64_t id; void *inst; uint8_t *xb; int nx, klass, ansi; int64_t ud; struct gobj *br; struct gobj *font; struct gdc *ownDC; int dirty, erase, ncdirty, whole, dying, clear, trk, extra, cblis; int32_t dr[4]; sbar sb[2]; int sbon[2]; void *ctl; struct hm *menu; void *subs, *subold;
-    int lazy, lx, ly, lw, lh; uint32_t lstyle; } w64win;   /* lazy: a hidden top-level window made off the main thread has no NSWindow until shown (win.h mkns) */
+    int lazy, lx, ly, lw, lh; uint32_t lstyle; int mode_w, mode_h; } w64win;   /* lazy: a hidden top-level window made off the main thread has no NSWindow until shown (win.h mkns) */
 #define NWIN 8192
 #include <wctype.h>
 #include <ctype.h>
 void *w64_native_fn(const char *, const char *); extern const w64_mod *w64_main; static const uint8_t *w_base(void) { return (const uint8_t *)(w64_main ? w64_main->base : 0); }
-static w64win *g_w[NWIN]; static int g_nw; static msg64 g_q[4096]; static uint32_t g_qr, g_qw; static pthread_mutex_t g_m = PTHREAD_MUTEX_INITIALIZER; static int g_quit = -1; static uint8_t g_key[256]; static double g_mx, g_my; static int g_hide, g_raw; static w64win *g_focus;
+static w64win *g_w[NWIN]; static int g_nw; static msg64 g_q[4096]; static uint32_t g_qr, g_qw; static pthread_mutex_t g_m = PTHREAD_MUTEX_INITIALIZER; static int g_quit = -1; static uint8_t g_key[256]; static double g_mx, g_my; static int g_hide, g_raw; static w64win *g_focus, *g_fswin;
 static struct { int32_t dx, dy; uint32_t btn, wheel, vk, scan, up, kind; } g_rawq[256]; static uint32_t g_rawn;
 #define U(n, r, ...) W64(user32, n, r, __VA_ARGS__)
 #define BOTH(n, r, args, body) W64(user32, n##A, r, args) body W64(user32, n##W, r, args) body
@@ -82,7 +82,7 @@ static int64_t wsend(w64win *w, uint32_t m, uint64_t wp, int64_t lp) { return ws
 - (void)windowDidBecomeKey:(id)n { void w64_bar(w64win *); w64_bar(w); post(w, 0x7fe0, 0, 0); }
 - (void)quitw:(id)s { post(w, 0x10, 0, 0); }
 - (void)windowDidResignKey:(id)n { memset(g_key, 0, 256); post(w, 6, 0, 0); if (![NSApp isActive]) post(w, 0x1c, 0, 0); }
-- (void)moved { NSRect c = [w->win contentRectForFrameRect:w->win.frame]; int x = c.origin.x, y = w64_screen().height - c.origin.y - c.size.height; post(w, 0x7fe1, (uint64_t)(uint32_t)x << 32 | (uint32_t)y, (int64_t)((uint64_t)(uint32_t)(int)c.size.width << 32 | (uint32_t)(int)c.size.height)); }
+- (void)moved { if (w == g_fswin && w->mode_w > 0 && !getenv("PE2_WINDOWED")) return; NSRect c = [w->win contentRectForFrameRect:w->win.frame]; int x = c.origin.x, y = w64_screen().height - c.origin.y - c.size.height; post(w, 0x7fe1, (uint64_t)(uint32_t)x << 32 | (uint32_t)y, (int64_t)((uint64_t)(uint32_t)(int)c.size.width << 32 | (uint32_t)(int)c.size.height)); }
 - (void)windowDidResize:(id)n { [self moved]; }
 - (void)windowDidMove:(id)n { [self moved]; }
 @end
@@ -112,19 +112,80 @@ static void autoclick(void) { static const char *c; static int init; static doub
 static int g_clip, g_letgo, g_cursor_hidden; static volatile int g_owned = 1;
 static void mouse_apply(void) {   /* main thread */
     int own = NSApp.isActive && !g_letgo; if (own != g_owned && getenv("W64_TRACE")) fprintf(stderr, "w64: mouse %s\n", own ? "taken by the game" : "given back"); g_owned = own;
-    CGAssociateMouseAndMouseCursorPosition(!(own && g_clip));
+    /* Only decouple cursor position when raw mouse input is active; ClipCursor alone (RTS/2D games) needs normal cursor motion. */
+    CGAssociateMouseAndMouseCursorPosition(!(own && g_clip && (g_raw & 1)));
     int hide = own && g_hide; if (hide != g_cursor_hidden) { if (hide) [NSCursor hide]; else [NSCursor unhide]; g_cursor_hidden = hide; }
+}
+static void fs_apply(void) {   /* main thread */
+    w64win *w = g_fswin;
+    if (w && w->magic == 0x57363457 && w->win && w->mode_w > 0 && w->mode_h > 0 && !getenv("PE2_WINDOWED")) {
+        if (NSApp.isActive) {
+            NSRect sf = [NSScreen mainScreen].frame;
+            [NSApp setPresentationOptions:NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar];
+            w->win.level = NSMainMenuWindowLevel + 1;
+            if (!NSEqualRects(w->win.frame, sf)) [w->win setFrame:sf display:YES];
+        } else {
+            w->win.level = NSNormalWindowLevel;
+            [NSApp setPresentationOptions:NSApplicationPresentationDefault];
+        }
+    } else {
+        if (w && w->magic == 0x57363457 && w->win) w->win.level = NSNormalWindowLevel;
+        [NSApp setPresentationOptions:NSApplicationPresentationDefault];
+    }
 }
 static void mouse_watch(void) {   /* main thread, once */
     static int once; if (once) return; once = 1; NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
-    [nc addObserverForName:NSApplicationDidResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; mouse_apply(); }];
-    [nc addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; g_letgo = 0; mouse_apply(); }];
+    [nc addObserverForName:NSApplicationDidResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; mouse_apply(); fs_apply(); }];
+    [nc addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; g_letgo = 0; mouse_apply(); fs_apply(); }];
 }
 /* a click in a window that is not the program's (the menu bar's tray icons, a Cocoa menu) is that window's own: it was
    also sent to the focused program window as a mouse message, so a right-click on a tray icon reached the editor */
 #define W64_MOUSE_EVENTS (NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp | NSEventMaskRightMouseDown | NSEventMaskRightMouseUp | \
     NSEventMaskOtherMouseDown | NSEventMaskOtherMouseUp | NSEventMaskMouseMoved | NSEventMaskLeftMouseDragged | \
     NSEventMaskRightMouseDragged | NSEventMaskOtherMouseDragged | NSEventMaskScrollWheel)
+static void view_to_mode(w64win *w, double vx, double vy, double *ox, double *oy) {
+    if (w && w->win && w->mode_w > 0 && w->mode_h > 0) {
+        NSSize v = w->win.contentView.bounds.size;
+        if ((int)v.width != w->mode_w || (int)v.height != w->mode_h) {
+            double s = fmin(v.width / w->mode_w, v.height / w->mode_h);
+            if (s > 0) {
+                double lx = (v.width - w->mode_w * s) / 2.0, ly = (v.height - w->mode_h * s) / 2.0;
+                double mx = (vx - lx) / s, my = (vy - ly) / s;
+                if (mx < 0) mx = 0; else if (mx >= w->mode_w) mx = w->mode_w - 1;
+                if (my < 0) my = 0; else if (my >= w->mode_h) my = w->mode_h - 1;
+                *ox = mx; *oy = my; return;
+            }
+        }
+    }
+    *ox = vx; *oy = vy;
+}
+void w64_set_mode(void *h, int mw, int mh) {
+    w64win *w = h ? (w64win *)h : g_focus;
+    if (!w || (uint64_t)w <= 0x10000 || w->magic != 0x57363457) return;
+    while (w->parent) w = w->parent;
+    w->mode_w = mw > 0 ? mw : 0; w->mode_h = mh > 0 ? mh : 0;
+    if (w->mode_w > 0 && w->mode_h > 0) {
+        if (getenv("PE2_WINDOWED")) {
+            if (g_fswin == w) g_fswin = 0;
+            on_main(^{
+                fs_apply();
+                if (!w->win) return;
+                NSUInteger mask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
+                if ((w->win.styleMask & mask) != mask) w->win.styleMask = mask;
+                NSRect vf = [NSScreen mainScreen].visibleFrame;
+                double cw = fmin(w->mode_w, vf.size.width), ch = fmin(w->mode_h, vf.size.height);
+                NSRect cr = NSMakeRect(vf.origin.x + (vf.size.width - cw) / 2.0, vf.origin.y + (vf.size.height - ch) / 2.0, cw, ch);
+                [w->win setFrame:[w->win frameRectForContentRect:cr] display:YES];
+            });
+        } else {
+            g_fswin = w;
+            on_main(^{ fs_apply(); });
+        }
+    } else if (g_fswin == w) {
+        g_fswin = 0;
+        on_main(^{ fs_apply(); });
+    }
+}
 static void klay_refresh(void);   /* the keyboard layout, read here on the main thread (end of this file) */
 static void events_until(double secs) {   /* Cocoa's events until one comes or secs pass; 0: only those waiting */
     if (!g_main_tid) { g_main_tid = self(); klay_refresh(); } __atomic_store_n(&g_wakeq, 0, __ATOMIC_RELEASE);
@@ -136,12 +197,12 @@ static void events_until(double secs) {   /* Cocoa's events until one comes or s
             case NSEventTypeKeyUp: keyev(w, e.keyCode, 0, 0); fwd = 0; break;
             case NSEventTypeFlagsChanged: if ((e.modifierFlags & NSEventModifierFlagCommand) && (g_clip || g_hide) && !g_letgo) { g_letgo = 1; mouse_apply(); }   /* Command gives the pointer back */
                 { uint32_t vk = km[e.keyCode & 127][0]; if ((vk == 0x5b || vk == 0x5c) && (w->kid || w->menu || w->owner)) { int dn = (e.modifierFlags & NSEventModifierFlagCommand) != 0; g_key[0x11] = g_key[0xa2] = dn ? 0x80 : 0; post(w, dn ? 0x100 : 0x101, 0x11, 1 | 0x1dll << 16 | (dn ? 0 : 3ll << 30)); } else if (vk) keyev(w, e.keyCode, !g_key[vk], 0); break; }
-            case NSEventTypeMouseMoved: case NSEventTypeLeftMouseDragged: case NSEventTypeRightMouseDragged: case NSEventTypeOtherMouseDragged: g_mx = p.x; g_my = H - p.y; { static double fx, fy; fx += e.deltaX; fy += e.deltaY; int ix = (int)fx, iy = (int)fy; fx -= ix; fy -= iy; if (ix || iy) { rawpush(0, ix, iy, 0, 0, 0, 0, 0); if (w64_input_tap) w64_input_tap(2, ix, iy); } } mouse(w, 0x200, 0, 0, 0, 0); break;
+            case NSEventTypeMouseMoved: case NSEventTypeLeftMouseDragged: case NSEventTypeRightMouseDragged: case NSEventTypeOtherMouseDragged: view_to_mode(w, p.x, H - p.y, &g_mx, &g_my); { static double fx, fy; fx += e.deltaX; fy += e.deltaY; int ix = (int)fx, iy = (int)fy; fx -= ix; fy -= iy; if (ix || iy) { rawpush(0, ix, iy, 0, 0, 0, 0, 0); if (w64_input_tap) w64_input_tap(2, ix, iy); } } mouse(w, 0x200, 0, 0, 0, 0); break;
             case NSEventTypeLeftMouseDown: if (g_letgo) { g_letgo = 0; mouse_apply(); }   /* a click in the game takes it again */
                 if (getenv("PE2_INPUTLOG")) fprintf(stderr, "w64: left down in window %p (ours %d) at %.0f,%.0f\n", (void *)e.window, of(e.window) != 0, p.x, H - p.y);
-                g_mx = p.x; g_my = H - p.y; mouse(w, e.clickCount == 2 ? 0x203 : 0x201, 1, 1, 1, 0); break; case NSEventTypeLeftMouseUp: g_mx = p.x; g_my = H - p.y; mouse(w, 0x202, 1, 0, 2, 0); break;
-            case NSEventTypeRightMouseDown: g_mx = p.x; g_my = H - p.y; mouse(w, 0x204, 2, 1, 4, 0); break; case NSEventTypeRightMouseUp: mouse(w, 0x205, 2, 0, 8, 0); break; case NSEventTypeOtherMouseDown: mouse(w, 0x207, 4, 1, 0x10, 0); break; case NSEventTypeOtherMouseUp: mouse(w, 0x208, 4, 0, 0x20, 0); break;
-            case NSEventTypeScrollWheel: { int d = (int)(e.hasPreciseScrollingDeltas ? e.scrollingDeltaY * 12 : e.scrollingDeltaY * 120); g_mx = p.x; g_my = H - p.y; if (d) { mouse(w, 0x20a, 0, 0, 0x400, (uint64_t)(uint16_t)d << 16); if (w64_input_tap) w64_input_tap(3, d, 0); } break; }
+                view_to_mode(w, p.x, H - p.y, &g_mx, &g_my); mouse(w, e.clickCount == 2 ? 0x203 : 0x201, 1, 1, 1, 0); break; case NSEventTypeLeftMouseUp: view_to_mode(w, p.x, H - p.y, &g_mx, &g_my); mouse(w, 0x202, 1, 0, 2, 0); break;
+            case NSEventTypeRightMouseDown: view_to_mode(w, p.x, H - p.y, &g_mx, &g_my); mouse(w, 0x204, 2, 1, 4, 0); break; case NSEventTypeRightMouseUp: view_to_mode(w, p.x, H - p.y, &g_mx, &g_my); mouse(w, 0x205, 2, 0, 8, 0); break; case NSEventTypeOtherMouseDown: view_to_mode(w, p.x, H - p.y, &g_mx, &g_my); mouse(w, 0x207, 4, 1, 0x10, 0); break; case NSEventTypeOtherMouseUp: view_to_mode(w, p.x, H - p.y, &g_mx, &g_my); mouse(w, 0x208, 4, 0, 0x20, 0); break;
+            case NSEventTypeScrollWheel: { int d = (int)(e.hasPreciseScrollingDeltas ? e.scrollingDeltaY * 12 : e.scrollingDeltaY * 120); view_to_mode(w, p.x, H - p.y, &g_mx, &g_my); if (d) { mouse(w, 0x20a, 0, 0, 0x400, (uint64_t)(uint16_t)d << 16); if (w64_input_tap) w64_input_tap(3, d, 0); } break; }
             default: break; } }
         else if (getenv("PE2_INPUTLOG") && (e.type == NSEventTypeLeftMouseDown || e.type == NSEventTypeKeyDown)) fprintf(stderr, "w64: event %d with no window of ours\n", (int)e.type);
         if (fwd) [NSApp sendEvent:e]; } } }
@@ -202,7 +263,19 @@ U(GetAsyncKeyState, int16_t, int k) { pump(0); return g_key[k & 255] ? (int16_t)
 static uint8_t keyst(int k) { k &= 255; uint8_t v = g_key[k] & 0x80; if (k == 0x14) v |= ([NSEvent modifierFlags] & NSEventModifierFlagCapsLock) ? 1 : 0; else if (k == 0x90) v |= 1; else v |= g_tog[k] & 1; return v; }
 U(GetKeyState, int16_t, int k) { uint8_t v = keyst(k); return (int16_t)((v & 0x80 ? 0x8000 : 0) | (v & 1)); }
 U(GetKeyboardState, int, uint8_t *o) { for (int i = 0; i < 256; i++) o[i] = keyst(i); return 1; }
-U(GetCursorPos, int, int32_t *p) { if (g_tcur_on) { p[0] = g_tcur[0]; p[1] = g_tcur[1]; return 1; } NSPoint m = [NSEvent mouseLocation]; p[0] = m.x; p[1] = w64_screen().height - m.y; return 1; }
+U(GetCursorPos, int, int32_t *p) {
+    if (g_tcur_on) { p[0] = g_tcur[0]; p[1] = g_tcur[1]; return 1; }
+    w64win *fw = g_focus; while (fw && fw->parent) fw = fw->parent;
+    if (fw && fw->win && fw->mode_w > 0 && fw->mode_h > 0) {
+        NSSize v = fw->win.contentView.bounds.size;
+        if ((int)v.width != fw->mode_w || (int)v.height != fw->mode_h) {
+            NSPoint lp = [fw->win convertPointFromScreen:[NSEvent mouseLocation]];
+            double mx = 0, my = 0; view_to_mode(fw, lp.x, v.height - lp.y, &mx, &my);
+            p[0] = fw->rx + (int32_t)mx; p[1] = fw->ry + (int32_t)my; return 1;
+        }
+    }
+    NSPoint m = [NSEvent mouseLocation]; p[0] = m.x; p[1] = w64_screen().height - m.y; return 1;
+}
 U(SetCursorPos, int, int x, int y) { if (g_tcur_on) { g_tcur[0] = x; g_tcur[1] = y; return 1; } { static int n; if (getenv("W64_TRACE") && n++ < 3) fprintf(stderr, "w64: SetCursorPos %d,%d owned %d\n", x, y, g_owned); } if (!g_owned) return 1; CGWarpMouseCursorPosition(CGPointMake(x, y)); return 1; }
 U(ShowCursor, int, int s) { static int c; c += s ? 1 : -1; int h = c < 0; if (h != g_hide) { g_hide = h; on_main(^{ mouse_apply(); }); } return c; }
 U(ClipCursor, int, const int32_t *r) { int k = r != 0; if (k != g_clip) { g_clip = k; on_main(^{ mouse_apply(); }); } return 1; }

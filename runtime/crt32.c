@@ -187,6 +187,23 @@ static __thread char *t_tok;
 CRT(strtok) { return A32(strtok_r(a[0] ? S(0) : 0, S(1), &t_tok)); }
 CRT(strtok_s) { char *c = P(*(uint32_t *)P(a[2])); char *r = strtok_r(a[0] ? S(0) : 0, S(1), &c); *(uint32_t *)P(a[2]) = A32(c); return A32(r); }
 CRT(_strdup) { return a[0] ? A32(lodup(S(0))) : 0; }
+CRT(_tempnam) {
+    extern void pe2_temp_ready(void);
+    pe2_temp_ready();
+    static uint32_t seq;
+    const char *dir = "C:\\TEMP";
+    if (a[0] && *S(0)) {
+        char *h = win2host(S(0));
+        struct stat st;
+        if (h && stat(h, &st) == 0 && S_ISDIR(st.st_mode)) dir = S(0);
+        free(h);
+    }
+    const char *pre = a[1] ? S(1) : "tmp";
+    size_t dl = strlen(dir);
+    char buf[512];
+    snprintf(buf, sizeof buf, "%s%s%s%u_%u", dir, (dl && (dir[dl - 1] == '\\' || dir[dl - 1] == '/')) ? "" : "\\", pre, (unsigned)getpid(), ++seq);
+    return A32(lodup(buf));
+}
 CRT(_strlwr) { for (char *s = S(0); *s; s++) *s = (char)tolower((uint8_t)*s); return a[0]; }
 CRT(_strupr) { for (char *s = S(0); *s; s++) *s = (char)toupper((uint8_t)*s); return a[0]; }
 CRT(_strlwr_s) { for (char *s = S(0); *s; s++) *s = (char)tolower((uint8_t)*s); return 0; }

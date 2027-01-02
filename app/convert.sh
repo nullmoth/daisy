@@ -158,7 +158,7 @@ until mkdir "$kl" 2>/dev/null; do
     op=$(cat "$kl/pid" 2>/dev/null); [ -n "$op" ] && ! kill -0 "$op" 2>/dev/null && { rm -rf "$kl"; continue; }
     kw=$((kw + 1)); [ $kw -gt 300 ] && { echo "FAILED: another conversion has held DAISY's tools for 5 minutes"; exit 1; }; sleep 1
 done
-echo $$ > "$kl/pid"; rsync -a --delete "$R/kit/" "$K/kit/"; ksr=$?; rm -rf "$kl"
+echo $$ > "$kl/pid"; rsync -a --delete --exclude 'w64/steam_gen.h' --exclude 'w64/steam_structs.h' --exclude 'w64/steam_tables.commit' "$R/kit/" "$K/kit/"; ksr=$?; rm -rf "$kl"
 [ $ksr = 0 ] || { echo "FAILED: could not copy the tools"; exit 1; }
 W="${DAISY_WORK:-$K/work}"; rm -rf "$W"; mkdir -p "$W"   # DAISY_WORK: a separate folder, so two conversions can run at once
 # where the program came from: the dropped item's quarantine (a download; for a folder, the folder's or the first
@@ -876,7 +876,13 @@ fi
 cp "$B/build.log" "$K/last-build.log" 2>/dev/null   # kept for a failed conversion
 # the reason, not just that it failed: Python stops the rewrite with a plain sentence ("... not a 64-bit x86 program"),
 # and ld names its problem without the word "error"
-[ -x "$B/$n.app/Contents/MacOS/$n" ] || { { grep -E "error|Undefined|failed|cannot|not a |ld: |Error|refused|stopped by signal|stopped with error" "$B/build.log" || grep -v "^@P" "$B/build.log" | tail -3; } | head -8; echo "FAILED: the build did not make an app"; exit 1; }
+if [ ! -x "$B/$n.app/Contents/MacOS/$n" ]; then
+    err_lines=$({ grep -iE "steam bridge:.*FAILED|FAILED:|error|Undefined|cannot|not a |ld: |refused|stopped by signal|stopped with error" "$B/build.log" || grep -v "^@P" "$B/build.log" | tail -3; } | head -8)
+    [ -n "$err_lines" ] && printf '%s\n' "$err_lines"
+    why=$(printf '%s\n' "$err_lines" | grep -m1 -iE "steam bridge:.*FAILED|FAILED:|daisy64:|error:|ld: |cannot|not a |refused|stopped by signal" | tr '\r\n' '  ')
+    [ -n "$why" ] && echo "FAILED: $why" || echo "FAILED: the build did not make an app"
+    exit 1
+fi
 # Graphics: the app gets the shader tool (Contents/Helpers) and a learn folder beside it. A Direct3D 9 shader the game
 # uses for the first time is recorded there, rewritten to Metal source by the tool and compiled by the system, so no
 # Metal compiler is needed and nothing has to be learned ahead of time.

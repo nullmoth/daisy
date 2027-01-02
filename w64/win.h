@@ -11,7 +11,17 @@ static int trace(void) { static int t = -1; if (t < 0) t = getenv("W64_TRACE") !
 static w64win *top(w64win *w) { while (w->parent) w = w->parent; return w; }
 void *w64_top(void *w) { return top(w); }
 void w64_client_size(void *p, int *a, int *b) { w64win *w = p; *a = w->rw; *b = w->rh; }
-NSView *w64_view(void *h) { w64win *w = W(h); return w && w->win ? w->win.contentView : nil; }
+static void mkns(w64win *o, uint32_t style, uint32_t ex, int x, int y, int w, int h);
+NSView *w64_view(void *h) {
+    w64win *w = W(h);
+    if (!w) return nil;
+    w = top(w);
+    if (w->lazy && !w->win) {
+        w->lazy = 0;
+        mkns(w, w->lstyle, w->ex, w->lx, w->ly, w->lw, w->lh);
+    }
+    return w->win ? w->win.contentView : nil;
+}
 struct gdc; NSView *w64_dc_view(void *dc);   /* the window a device context draws on (OpenGL: w64/wgl.m) */
 #define SBW 16
 static void inset(w64win *w, int *l, int *t, int *r, int *b) { int e = 0; if (w->parent) { if (w->ex & 0x200) e = 2; else if (w->style & 0x800000) e = 1; } *l = *t = *r = *b = e; if (w->sbon[1] && (w->style & 0x200000)) *r += SBW; if (w->sbon[0] && (w->style & 0x100000)) *b += SBW; }
@@ -93,7 +103,7 @@ static int setpos(w64win *w, void *after, int x, int y, int cx, int cy, uint32_t
     uint8_t b[40] = {0}; memcpy(b, &w, 8); memcpy(b + 8, &after, 8); int32_t v[5] = {x, y, cx, cy, (int)f}; memcpy(b + 16, v, 20); if (!(f & 0x400)) wsend(w, 0x46, 0, (int64_t)b); memcpy(v, b + 16, 20); x = v[0]; y = v[1]; cx = v[2]; cy = v[3]; f = v[4]; if (cx < 0) cx = 0; if (cy < 0) cy = 0; int ow = w->rw, oh = w->rh, ox = w->rx, oy = w->ry; int vis = w->parent ? shown(w) : 0;
     int nx = f & 2 ? w->rx : x, ny = f & 2 ? w->ry : y, nw = f & 1 ? w->rw : cx, nh = f & 1 ? w->rh : cy; int mv = nx != ox || ny != oy, sz = nw != ow || nh != oh;
     if (w->parent) { if (vis && (mv || sz)) under(w); w->rx = nx; w->ry = ny; w->rw = nw; w->rh = nh; if (!(f & 4) && w->parent) { relink(w, after == (void *)-1 || after == (void *)-2 ? 0 : after); } if (vis && mv && !sz) invalall(w); }
-    else { if (!nw || !nh) { nw = imax(nw, 1); nh = imax(nh, 1); } w->rx = nx; w->ry = ny; w->rw = nw; w->rh = nh; if (w->win && (mv || sz)) { double H = w64_screen().height; NSRect c = NSMakeRect(nx, H - ny - nh, nw, nh); on_main(^{ [w->win setFrame:[w->win frameRectForContentRect:c] display:YES]; }); } if (!(f & 4) && w->win && w->shown && !(f & 0x10)) on_main(^{ [w->win orderFront:nil]; }); }
+    else { if (!nw || !nh) { nw = imax(nw, 1); nh = imax(nh, 1); } w->rx = nx; w->ry = ny; w->rw = nw; w->rh = nh; if (w->win && (mv || sz) && !(w == g_fswin && w->mode_w > 0 && !getenv("PE2_WINDOWED"))) { double H = w64_screen().height; NSRect c = NSMakeRect(nx, H - ny - nh, nw, nh); on_main(^{ [w->win setFrame:[w->win frameRectForContentRect:c] display:YES]; }); } if (!(f & 4) && w->win && w->shown && !(f & 0x10)) on_main(^{ [w->win orderFront:nil]; }); }
     if (f & 0x80 && (w->parent ? w->style & 0x10000000 : w->shown)) { if (w->parent) { under(w); w->style &= ~0x10000000; } else showwin(w, 0); }
     /* SWP_FRAMECHANGED resizes only when the client area really changed (a border or scroll bar came or went): MFC
        frames it during WM_CREATE, and an unconditional WM_SIZE laid out WinMerge's splitter before it had its panes */
@@ -160,7 +170,7 @@ U(CreateWindowExA, void *, uint32_t ex, const char *c, const char *t, uint32_t s
 U(CreateWindowExW, void *, uint32_t ex, const uint16_t *c, const uint16_t *t, uint32_t st, int x, int y, int w, int h, void *p, void *m, void *i, void *pr) { return mkwin(c, 0, t, ex, st, x, y, w, h, p, m, i, pr); }
 void w64_surface_gone(void *);
 static void destroywin(w64win *w) { if (!W(w) || w->dying) return; w->dying = 1; if (trace()) fprintf(stderr, "win: destroy %p %s\n", w, w->cls); if (w->parent && !(w->ex & 4)) wsend(w->parent, 0x210, 2 | (w->id & 0xffff) << 16, (int64_t)w); if (!w->parent && w->shown && W(g_focus) && top(g_focus) == w) { w64win *ow = W(w->owner); if (ow && ow->shown) { ow->style &= ~0; activate(ow); } } for (int i = 0; i < g_nw; i++) if (g_w[i] && g_w[i]->owner == w && g_w[i] != w) destroywin(g_w[i]); if (g_focus == w) g_focus = 0; if (trace()) fprintf(stderr, "win: WM_DESTROY %p proc %p tid %u self %u\n", w, (void *)w->proc, w->tid, self()); wsend(w, 2, 0, 0); while (w->kid) { w64win *k = w->kid; destroywin(k); if (w->kid == k) w->kid = k->next; } wsend(w, 0x82, 0, 0); if (w->parent) { if (shown(w)) under(w); w64win **q = &w->parent->kid; while (*q && *q != w) q = &(*q)->next; if (*q) *q = w->next; } else if (w->win) { NSWindow *nw = w->win; on_main(^{ [nw orderOut:nil]; }); w64_surface_gone(w); }
-    if (g_focus == w) g_focus = 0; if (g_cap == w) g_cap = 0; if (g_car.w == w) g_car.w = 0; pthread_mutex_lock(&g_cm); for (int i = 0; i < g_nw; i++) if (g_w[i] == w) g_w[i] = 0; pthread_mutex_unlock(&g_cm); pthread_mutex_lock(&g_m); for (int i = 0; i < 256; i++) if (g_tm[i].ms && g_tm[i].w == w) g_tm[i].ms = 0; for (uint32_t i = g_qr; i != g_qw; i++) if (g_q[i % 4096].h == w) { g_q[i % 4096].h = 0; g_q[i % 4096].m = 0; } pthread_mutex_unlock(&g_m); w->magic = 0; w->proc = 0; }
+    if (g_focus == w) g_focus = 0; if (g_cap == w) g_cap = 0; if (g_car.w == w) g_car.w = 0; if (g_fswin == w) { g_fswin = 0; on_main(^{ fs_apply(); }); } pthread_mutex_lock(&g_cm); for (int i = 0; i < g_nw; i++) if (g_w[i] == w) g_w[i] = 0; pthread_mutex_unlock(&g_cm); pthread_mutex_lock(&g_m); for (int i = 0; i < 256; i++) if (g_tm[i].ms && g_tm[i].w == w) g_tm[i].ms = 0; for (uint32_t i = g_qr; i != g_qw; i++) if (g_q[i % 4096].h == w) { g_q[i % 4096].h = 0; g_q[i % 4096].m = 0; } pthread_mutex_unlock(&g_m); w->magic = 0; w->proc = 0; }
 U(DestroyWindow, int, void *h) { if (!W(h)) return 0; destroywin(W(h)); return 1; }
 /* The desktop window: a real handle (Qt wraps it for its Desktop widget and gives up on 0), with no Mac window of
    its own; its rectangles are the screen's */
@@ -171,8 +181,8 @@ U(IsWindowEnabled, int, void *h) { if (FW(h)) return FWL(h) != 0; w64win *w = W(
 U(EnableWindow, int, void *h, int e) { w64win *w = W(h); if (!w) return 0; int was = (w->style & 0x08000000) != 0; if (e) w->style &= ~0x08000000; else w->style |= 0x08000000; if (was == !!e) { if (!e && g_focus == w) setfocus(w->parent); wsend(w, 0xa, e != 0, 0); invalall(w); if (w->clear) under(w); } return was; }
 U(IsIconic, int, void *h) { w64win *w = W(h); return w && w->win && w->win.miniaturized; }
 U(IsZoomed, int, void *h) { w64win *w = W(h); return w && w->win && (w->win.styleMask & NSWindowStyleMaskResizable) && w->win.zoomed; }
-U(GetClientRect, int, void *h, int32_t *r) { fwin *f_ = FWL(h); if (f_) { r[0] = r[1] = 0; r[2] = f_->w; r[3] = f_->h; return 1; } if (h == &g_desk) h = 0; w64win *w = W(h); r[0] = r[1] = r[2] = r[3] = 0; if (!w) { if (!h) { NSSize s = w64_screen(); r[2] = s.width; r[3] = s.height; return 1; } return 0; } csize(w, r + 2, r + 3); return 1; }
-U(GetWindowRect, int, void *h, int32_t *r) { fwin *f_ = FWL(h); if (f_) { r[0] = f_->x; r[1] = f_->y; r[2] = f_->x + f_->w; r[3] = f_->y + f_->h; return 1; } if (h == &g_desk) h = 0; w64win *w = W(h); if (!w) { memset(r, 0, 16); if (!h) { NSSize s = w64_screen(); r[2] = s.width; r[3] = s.height; } return !h; } int x, y; w64win *t = top(w); wo(w, &x, &y); r[0] = x + t->rx; r[1] = y + t->ry; r[2] = r[0] + w->rw; r[3] = r[1] + w->rh; return 1; }
+U(GetClientRect, int, void *h, int32_t *r) { fwin *f_ = FWL(h); if (f_) { r[0] = r[1] = 0; r[2] = f_->w; r[3] = f_->h; return 1; } if (h == &g_desk) h = 0; w64win *w = W(h); r[0] = r[1] = r[2] = r[3] = 0; if (!w) { if (!h) { NSSize s = w64_screen(); r[2] = s.width; r[3] = s.height; return 1; } return 0; } if (w == g_fswin && w->mode_w > 0 && !getenv("PE2_WINDOWED")) { r[2] = w->mode_w; r[3] = w->mode_h; return 1; } csize(w, r + 2, r + 3); return 1; }
+U(GetWindowRect, int, void *h, int32_t *r) { fwin *f_ = FWL(h); if (f_) { r[0] = f_->x; r[1] = f_->y; r[2] = f_->x + f_->w; r[3] = f_->y + f_->h; return 1; } if (h == &g_desk) h = 0; w64win *w = W(h); if (!w) { memset(r, 0, 16); if (!h) { NSSize s = w64_screen(); r[2] = s.width; r[3] = s.height; } return !h; } if (w == g_fswin && w->mode_w > 0 && !getenv("PE2_WINDOWED")) { r[0] = r[1] = 0; r[2] = w->mode_w; r[3] = w->mode_h; return 1; } int x, y; w64win *t = top(w); wo(w, &x, &y); r[0] = x + t->rx; r[1] = y + t->ry; r[2] = r[0] + w->rw; r[3] = r[1] + w->rh; return 1; }
 U(ClientToScreen, int, void *h, int32_t *p) { fwin *f_ = FWL(h); if (f_) { p[0] += f_->x; p[1] += f_->y; return 1; } w64win *w = W(h); if (!w) return 0; int x, y; cscreen(w, &x, &y); p[0] += x; p[1] += y; return 1; }
 U(ScreenToClient, int, void *h, int32_t *p) { fwin *f_ = FWL(h); if (f_) { p[0] -= f_->x; p[1] -= f_->y; return 1; } w64win *w = W(h); if (!w) return 0; int x, y; cscreen(w, &x, &y); p[0] -= x; p[1] -= y; return 1; }
 U(MapWindowPoints, int, void *a, void *b, int32_t *p, uint32_t n) { int x = 0, y = 0, u = 0, v = 0; if (W(a)) cscreen(a, &x, &y); if (W(b)) cscreen(b, &u, &v); for (uint32_t i = 0; i < n; i++) { p[2*i] += x - u; p[2*i+1] += y - v; } return ((y - v) & 0xffff) << 16 | ((x - u) & 0xffff); }

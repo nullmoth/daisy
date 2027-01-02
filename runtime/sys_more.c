@@ -94,14 +94,21 @@ NATIVE(kernel32, FileTimeToDosDateTime, 3) {
     if (a[1]) memcpy(P(a[1]), &d, 2); if (a[2]) memcpy(P(a[2]), &ti, 2);
     return 1;
 }
-NATIVE(kernel32, GetDateFormatW, 6) {
-    static pe2_fn f; if (!f) f = pe2_native_fn("kernel32.dll", "GetDateFormatA");
-    char t[64]; uint32_t b[6] = {a[0], a[1], a[2], 0, A32(t), sizeof t};
-    char *lt = lo_alloc(64, 1); b[4] = A32(lt); uint32_t k = (uint32_t)f(b); snprintf(t, sizeof t, "%s", lt); lo_free(lt);
+static uint32_t dt_format_w(const char *fn, uint32_t *a) {
+    pe2_fn f = pe2_native_fn("kernel32.dll", fn); if (!f) return 0;
+    char *lfmt = 0;
+    if (a[3]) { char *u = w2u(P(a[3])); if (u) { lfmt = lo_strdup(u); free(u); } }
+    char *lt = lo_alloc(128, 1);
+    uint32_t b[6] = {a[0], a[1], a[2], lfmt ? A32(lfmt) : 0, A32(lt), 128};
+    uint32_t k = (uint32_t)f(b);
+    char t[128]; snprintf(t, sizeof t, "%s", lt);
+    lo_free(lt); if (lfmt) lo_free(lfmt);
     if (!k) return 0;
     uint32_t need = (uint32_t)strlen(t) + 1; if (!a[5]) return need; if (a[5] < need) { set_last_error(122); return 0; }
     u2w(t, P(a[4]), a[5]); return need;
 }
+NATIVE(kernel32, GetDateFormatW, 6) { return dt_format_w("GetDateFormatA", a); }
+NATIVE(kernel32, GetTimeFormatW, 6) { return dt_format_w("GetTimeFormatA", a); }
 int file_fd(uint32_t h);
 NATIVE(kernel32, GetFileSizeEx, 2) {
     struct stat s; int fd = file_fd(a[0]); if (fd < 0 || fstat(fd, &s)) { set_last_error(6); return 0; }
@@ -111,7 +118,7 @@ NATIVE(kernel32, SetFilePointerEx, 5) {
     int fd = file_fd(a[0]); if (fd < 0) { set_last_error(6); return 0; }
     int64_t off = (int64_t)(a[1] | (uint64_t)a[2] << 32);
     off_t r = lseek(fd, off, a[4] == 0 ? SEEK_SET : a[4] == 1 ? SEEK_CUR : SEEK_END);
-    if (r < 0) { host_errno_to_win(); return 0; }
+    if (r < 0) { if (errno == EINVAL) set_last_error(131); else host_errno_to_win(); return 0; }
     if (a[3]) { int64_t v = r; memcpy(P(a[3]), &v, 8); }
     return 1;
 }

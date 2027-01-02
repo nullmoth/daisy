@@ -4,8 +4,8 @@ DAISY does not include Valve's files. The interface tables the bridge is generat
 (lsteamclient), which Valve publishes under its own Steamworks license, so they are downloaded here, from Valve's own
 public repository at one fixed commit, checked against the checksums below, and turned into the bridge by
 gen_steam.py on the user's Mac, the way the user gets Steam itself from Valve. This runs once; later Steam games reuse
-the result. Prints OK, or FAILED: <why> (then the game is built without the bridge and Steam features do not work)."""
-import hashlib, os, shutil, subprocess, sys, tempfile
+the result. Prints OK, or FAILED: <detailed reason> and exits non-zero."""
+import hashlib, os, shutil, subprocess, sys, tempfile, time
 
 COMMIT = 'e78e12322b45bb31e95420a98d41e9aa13c2c07f'   # Proton 11.0, the tables gen_steam.py was written against
 URL = 'https://raw.githubusercontent.com/ValveSoftware/Proton/' + COMMIT + '/lsteamclient/'
@@ -65,17 +65,41 @@ def main():
     tmp = tempfile.mkdtemp(prefix='daisy-steam.')
     try:
         src = os.path.join(tmp, 'lsteamclient'); os.makedirs(src); os.makedirs(os.path.join(tmp, 'out', 'w64'))
-        cmd = ['/usr/bin/curl', '-fsSL', '--retry', '2', '--max-time', '300', '-Z']
-        for f in FILES: cmd += ['-o', os.path.join(src, f), URL + f]
-        r = subprocess.run(cmd, capture_output=True, text=True)
-        if r.returncode:
-            print('FAILED: could not download the Steam tables from Valve (' + (r.stderr.strip().splitlines() or ['no network'])[-1] + ')'); return 1
-        for f, want in FILES.items():
-            got = hashlib.sha256(open(os.path.join(src, f), 'rb').read()).hexdigest()
-            if got != want: print(f'FAILED: {f} from Valve is not the expected file (checksum {got[:12]})'); return 1
+        # sequential over a single reused HTTP/1.1 keep-alive connection: parallel -Z opened 41 connections at once
+        # and hit HTTP/2 nghttp2 errors or GitHub 503 rate limits on the tail files
+        missing = list(FILES)
+        last_r = None
+        for attempt in range(3):
+            if attempt: time.sleep(2 * attempt)
+            cmd = ['/usr/bin/curl', '-fsSL', '--http1.1', '--retry', '3', '--retry-delay', '1', '--max-time', '300']
+            for f in missing: cmd += ['-o', os.path.join(src, f), URL + f]
+            last_r = subprocess.run(cmd, capture_output=True, text=True)
+            missing = [f for f, expect in FILES.items()
+                       if not os.path.isfile(os.path.join(src, f))
+                       or hashlib.sha256(open(os.path.join(src, f), 'rb').read()).hexdigest() != expect]
+            if not missing:
+                break
+        if missing:
+            rc = last_r.returncode if last_r else 1
+            errs = list(dict.fromkeys(l.strip() for l in (last_r.stderr if last_r else '').splitlines() if l.strip()))
+            detail = '; '.join(errs[-4:]) if errs else f'curl exited with code {rc} (no network)'
+            miss = f'; missing {len(missing)}/{len(FILES)} files (e.g. {", ".join(missing[:3])})' if missing else ''
+            print(f'FAILED: could not download the Steam tables from {URL} (curl exit {rc}: {detail}{miss})')
+            return 1
+        for f, expect in FILES.items():
+            p = os.path.join(src, f)
+            if not os.path.isfile(p):
+                print(f'FAILED: {f} was not downloaded from {URL + f}'); return 1
+            data = open(p, 'rb').read()
+            got = hashlib.sha256(data).hexdigest()
+            if got != expect:
+                print(f'FAILED: {f} from Valve is not the expected file (expected sha256 {expect[:12]}, got {got[:12]}, {len(data)} bytes)'); return 1
         r = subprocess.run([sys.executable, '-I', '-B', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'gen_steam.py'), src, os.path.join(tmp, 'out')],
                            capture_output=True, text=True)
-        if r.returncode: print('FAILED: making the bridge tables: ' + (r.stderr.strip().splitlines() or ['?'])[-1]); return 1
+        if r.returncode:
+            detail = '\n'.join(s for s in (r.stderr.strip(), r.stdout.strip()) if s) or f'exit code {r.returncode}'
+            print(f'FAILED: making the Steam bridge tables (gen_steam.py exit {r.returncode}): {detail}')
+            return 1
         for o in OUTS:
             shutil.copy(os.path.join(tmp, 'out', 'w64', o), os.path.join(w64, o + '.t')); os.replace(os.path.join(w64, o + '.t'), os.path.join(w64, o))
         with open(stamp + '.t', 'w') as f: f.write(want + '\n')

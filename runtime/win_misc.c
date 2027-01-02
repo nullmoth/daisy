@@ -92,6 +92,7 @@ NATIVE(advapi32, RegCreateKeyExA, 9) {
     *(uint32_t *)P(a[7]) = h_new(H_MAPPING, k); if (a[8]) *(uint32_t *)P(a[8]) = existed ? 2 : 1;
     return 0;
 }
+NATIVE(advapi32, RegCreateKeyA, 3) { uint32_t b[9] = {a[0], a[1], 0, 0, 0, 0xf003f, 0, a[2], 0}; return n_advapi32_RegCreateKeyExA(b); }
 NATIVE(advapi32, RegCloseKey, 1) { if (!root_name(a[0])) { free(h_get(a[0], H_MAPPING)); h_close(a[0]); } return 0; }
 static regval *val_find(const char *k, const char *name) {
     char *n = lower_dup(name ? name : "");

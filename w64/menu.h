@@ -16,7 +16,23 @@ K_(LockResource, void *, void *p) { return p; }
 K_(FreeResource, int, void *p) { return 0; }
 static const uint16_t *rstr(void *m, uint32_t id, int *n) { uint32_t sz; const uint16_t *p = (const uint16_t *)rget(m, 6, (const uint16_t *)(uint64_t)(id / 16 + 1), &sz); if (!p) return 0; for (uint32_t i = 0; i < id % 16; i++) p += 1 + *p; *n = *p; return p + 1; }
 U(LoadStringW, int, void *m, uint32_t id, uint16_t *o, int n) { int k; const uint16_t *s = rstr(m, id, &k); if (!s) { if (n) o[0] = 0; return 0; } if (!n) { *(const uint16_t **)o = s; return k; } if (k > n - 1) k = n - 1; memcpy(o, s, 2 * k); o[k] = 0; return k; }
-U(LoadStringA, int, void *m, uint32_t id, char *o, int n) { int k; const uint16_t *s = rstr(m, id, &k); if (n) o[0] = 0; if (!s || !n) return 0; if (k > n - 1) k = n - 1; for (int i = 0; i < k; i++) o[i] = (char)s[i]; o[k] = 0; return k; }
+U(LoadStringA, int, void *m, uint32_t id, char *o, int n) {
+    int k; const uint16_t *s = rstr(m, id, &k);
+    if (n) o[0] = 0; if (!s || !n) return 0;
+    int out = 0;
+    for (int i = 0; i < k; i++) {
+        uint32_t cp = s[i];
+        if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < k && s[i + 1] >= 0xdc00 && s[i + 1] <= 0xdfff)
+            cp = 0x10000 + ((cp - 0xd800) << 10) + (s[++i] - 0xdc00);
+        int need = cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+        if (out + need >= n) break;
+        if (need == 1) o[out++] = (char)cp;
+        else if (need == 2) { o[out++] = (char)(0xc0 | (cp >> 6)); o[out++] = (char)(0x80 | (cp & 0x3f)); }
+        else if (need == 3) { o[out++] = (char)(0xe0 | (cp >> 12)); o[out++] = (char)(0x80 | ((cp >> 6) & 0x3f)); o[out++] = (char)(0x80 | (cp & 0x3f)); }
+        else { o[out++] = (char)(0xf0 | (cp >> 18)); o[out++] = (char)(0x80 | ((cp >> 12) & 0x3f)); o[out++] = (char)(0x80 | ((cp >> 6) & 0x3f)); o[out++] = (char)(0x80 | (cp & 0x3f)); }
+    }
+    o[out] = 0; return out;
+}
 static gobj *rbitmap(void *m, const uint16_t *id) { uint32_t n; const uint8_t *p = rget(m, 2, id, &n); return p ? w64_bitmap_dib(p, n, 0) : 0; }
 static gobj *ricon(void *m, const uint16_t *id, int cx) { uint32_t n; if (!m && (uint64_t)id >= 32512 && (uint64_t)id < 32520) { gobj *o = imnew(32, 32); int k = (int)(uint64_t)id; uint32_t c = k == 32513 ? 0xffd13438 : k == 32515 ? 0xffffb900 : 0xff0078d4; for (int i = 0; i < 1024; i++) { int x = i % 32 - 16, y = i / 32 - 16; if (x * x + y * y < 225) o->px[i] = c; } return o; } const uint8_t *g = rget(m, 14, id, &n); if (!g) return 0; int cnt = *(uint16_t *)(g + 4), best = -1, bs = 0; for (int i = 0; i < cnt; i++) { const uint8_t *e = g + 6 + 14 * i; int w = e[0] ? e[0] : 256, bpp = *(uint16_t *)(e + 6); int sc = (w == cx ? 100000 : w > cx ? 50000 - w : w) + bpp; if (best < 0 || sc > bs) { best = i; bs = sc; } } if (best < 0) return 0; const uint8_t *p = rget(m, 3, (const uint16_t *)(uint64_t)*(uint16_t *)(g + 6 + 14 * best + 12), &n); gobj *o = p ? w64_icon(p, n) : 0; return o && cx && o->w != cx ? imscale(o, cx, cx) : o; }
 static gobj *fileimg(const uint16_t *path, uint32_t type, int cx) { char b[1024], p[1024]; int w64_wide(const uint16_t *, char *, int), w64_hpath(const char *, char *, int); if (!w64_wide(path, b, 1024) || !w64_hpath(b, p, 1024)) return 0; FILE *f = fopen(p, "rb"); if (!f) return 0; fseek(f, 0, 2); long n = ftell(f); rewind(f); uint8_t *d = malloc(n + 1); n = fread(d, 1, n, f); fclose(f); gobj *o = 0; if (type == 0 && n > 54 && d[0] == 'B') o = w64_bitmap_dib(d + 14, (uint32_t)n - 14, 0); else if (type == 1 && n > 22) { int cnt = *(uint16_t *)(d + 4), best = 0, bs = -1; for (int i = 0; i < cnt && 22 + 16 * i <= n; i++) { const uint8_t *e = d + 6 + 16 * i; int w = e[0] ? e[0] : 256; int sc = (w == cx ? 100000 : w > cx ? 50000 - w : w); if (sc > bs) { bs = sc; best = i; } } uint32_t sz = *(uint32_t *)(d + 6 + 16 * best + 8), of = *(uint32_t *)(d + 6 + 16 * best + 12); if ((long)of + sz <= n) o = w64_icon(d + of, sz); if (o && cx && o->w != cx) o = imscale(o, cx, cx); } free(d); return o; }

@@ -22,6 +22,7 @@
 #include <mach/mach_time.h>
 
 pe2_fn pe2_native_fn(const char *dll, const char *name);
+extern void pe2_set_mode(uint32_t h, int mw, int mh);
 uint32_t com_vtable(const char *iface, const char *const *methods, uint32_t n);
 void *com_new(uint32_t vtbl, uint32_t size);
 #ifdef PE2_GUI32
@@ -98,7 +99,7 @@ typedef struct ddsurf {
     uint32_t uniq;
 } ddsurf;
 typedef struct dddev {
-    ddobj o; uint32_t hwnd, coop; int mw, mh, mbpp, mode_set;
+    ddobj o; uint32_t hwnd, coop; int mw, mh, mbpp, mode_set, fs_desk_coords;
     ddsurf *primary;
     /* showing frames */
     CALayer *ly; NSView *view; IOSurfaceRef ring[3]; int rw, rh, rcur; uint64_t last_show; int dirty;
@@ -308,6 +309,7 @@ NATIVE(ddimpl, CreateSurface, 4) {
         for (int i = 1; i <= nb; i++) { ddsurf *b = surf_new(d, d->mw, d->mh, d->mbpp, (caps & ~(0x200u | 0x20u)) | 0x4); if (!b) return DDERR_OUTOFMEMORY; s->chain[i] = b; }
         if (nb) s->back = s->chain[1];
         for (int i = 1; i < nb; i++) s->chain[i]->back = s->chain[i + 1];
+        if (d->coop & 0x11) pe2_set_mode(d->hwnd, s->w, s->h);
         TR("primary %dx%d %d bpp, %d back buffer(s), %s\n", s->w, s->h, s->bpp, nb, d->coop & 0x11 ? "fullscreen" : "windowed");
     } else {
         int w = (fl & 4) ? (int)u[3] : d->mw, h = (fl & 2) ? (int)u[2] : d->mh;
@@ -354,14 +356,16 @@ NATIVE(ddimpl, GetMonitorFrequency, 2) { if (a[1]) *(uint32_t *)P(a[1]) = 60; re
 NATIVE(ddimpl, GetScanLine, 2) { if (a[1]) *(uint32_t *)P(a[1]) = 0; return DD_OK; }
 NATIVE(ddimpl, GetVerticalBlankStatus, 2) { static int t; if (a[1]) *(uint32_t *)P(a[1]) = (uint32_t)(t ^= 1); return DD_OK; }
 NATIVE(ddimpl, Initialize, 2) { return DD_OK; }
-NATIVE(ddimpl, RestoreDisplayMode, 1) { return DD_OK; }
+NATIVE(ddimpl, RestoreDisplayMode, 1) { dddev *d = IMPL(a[0]); if (d->hwnd) pe2_set_mode(d->hwnd, 0, 0); return DD_OK; }
 NATIVE(ddimpl, SetCooperativeLevel, 3) {
     dddev *d = IMPL(a[0]); d->hwnd = a[1]; d->coop = a[2];
     TR("cooperative level %#x on window %#x\n", a[2], a[1]); return DD_OK;
 }
 static uint32_t set_mode(dddev *d, int w, int h, int bpp) {
     if (!mode_ok(w, h, bpp)) { TR("display mode %dx%dx%d refused\n", w, h, bpp); return DDERR_INVALIDMODE; }
-    d->mw = w; d->mh = h; d->mbpp = bpp; d->mode_set = 1; TR("display mode %dx%d %d bpp\n", w, h, bpp); return DD_OK;
+    d->mw = w; d->mh = h; d->mbpp = bpp; d->mode_set = 1;
+    if (d->hwnd && (d->coop & 0x11)) pe2_set_mode(d->hwnd, w, h);
+    TR("display mode %dx%d %d bpp\n", w, h, bpp); return DD_OK;
 }
 NATIVE(ddimpl, SetDisplayMode1, 4) { return set_mode(IMPL(a[0]), (int)a[1], (int)a[2], (int)a[3]); }
 NATIVE(ddimpl, SetDisplayMode, 6) { return set_mode(IMPL(a[0]), (int)a[1], (int)a[2], (int)a[3]); }
@@ -431,13 +435,16 @@ static void blit(ddsurf *d, rc dr, ddsurf *s, rc sr, int key, uint32_t klo, uint
     int dw = dr.r - dr.l, dh = dr.b - dr.t, sw = sr.r - sr.l, sh = sr.b - sr.t;
     if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) return;
     int same = d->bpp == s->bpp && (d->bpp == 8 || (d->rmask == s->rmask && d->gmask == s->gmask && d->bmask == s->bmask));
-    for (int y = 0; y < dh; y++) {
+    int y0 = (d == s && dr.t > sr.t) ? dh - 1 : 0, y1 = (d == s && dr.t > sr.t) ? -1 : dh, yd = (d == s && dr.t > sr.t) ? -1 : 1;
+    int xrev = (d == s && dr.t == sr.t && dr.l > sr.l);
+    for (int y = y0; y != y1; y += yd) {
         int ty = dr.t + y; if (ty < 0 || ty >= d->h) continue;
         int sy = sr.t + (my ? (dh - 1 - y) : y) * sh / dh; if (sy < 0 || sy >= s->h) continue;
         if (same && !key && !mx && dw == sw && dr.l >= 0 && dr.r <= d->w && sr.l >= 0 && sr.r <= s->w) {
             int bp = d->bpp / 8; memmove(d->px + ty * d->pitch + dr.l * bp, s->px + sy * s->pitch + sr.l * bp, (size_t)(dw * bp)); continue;
         }
-        for (int x = 0; x < dw; x++) {
+        for (int xi = 0; xi < dw; xi++) {
+            int x = xrev ? (dw - 1 - xi) : xi;
             int tx = dr.l + x; if (tx < 0 || tx >= d->w) continue;
             int sx = sr.l + (mx ? (dw - 1 - x) : x) * sw / dw; if (sx < 0 || sx >= s->w) continue;
             uint32_t v = get_px(s, sx, sy);
@@ -446,16 +453,33 @@ static void blit(ddsurf *d, rc dr, ddsurf *s, rc sr, int key, uint32_t klo, uint
         }
     }
 }
+/* some fullscreen DirectDraw games (e.g. Heroes III) still add ClientToScreen(hwnd) to primary rects, assuming the
+   fullscreen window sits at (0, 0); on macOS the window may sit below the menu bar or at a saved offset. Detect that
+   once a primary rect overflows the display mode and shift subsequent primary rects back into surface coordinates. */
+static void fs_adjust_rect(ddsurf *d, rc *dr) {
+    if (!d->primary || !d->dd || !(d->dd->coop & 0x11)) return;
+    uint32_t hw = d->clip && d->clip->hwnd ? d->clip->hwnd : d->dd->hwnd;
+    if (!hw) return;
+    int ox = 0, oy = 0; client_origin(hw, &ox, &oy);
+    if (!ox && !oy) return;
+    if (!d->dd->fs_desk_coords) {
+        if ((dr->r > d->w || dr->b > d->h) && dr->l >= ox && dr->t >= oy) d->dd->fs_desk_coords = 1;
+        else return;
+    }
+    dr->l -= ox; dr->t -= oy; dr->r -= ox; dr->b -= oy;
+}
 /* where a blit onto a windowed game's primary lands: the program gives desktop coordinates already */
 NATIVE(ddsimpl, Blt, 6) {
     ddsurf *d = S(a[0]); if (!d->px) return DDERR_GENERIC;
     uint32_t fl = a[4]; const uint32_t *fx = P(a[5]); rc dr;
     if (!rect_of(d, a[1], &dr)) return DD_OK;
+    if (a[1]) fs_adjust_rect(d, &dr);
     if (fl & 0x400) {                                   /* DDBLT_COLORFILL */
         uint32_t c = fx ? fx[20] : 0;
         for (int y = dr.t < 0 ? 0 : dr.t; y < dr.b && y < d->h; y++) for (int x = dr.l < 0 ? 0 : dr.l; x < dr.r && x < d->w; x++) put_px(d, x, y, c);
     } else if (a[2]) {
         ddsurf *s = S(a[2]); rc sr; if (!s->px || !rect_of(s, a[3], &sr)) return DD_OK;
+        if (a[3]) fs_adjust_rect(s, &sr);
         int key = 0; uint32_t klo = 0, khi = 0;
         if ((fl & 0x10000) && fx) { key = 1; klo = fx[23]; khi = fx[24]; }                 /* KEYSRCOVERRIDE */
         else if ((fl & 0x8000) && s->has_srckey) { key = 1; klo = s->srckey_lo; khi = s->srckey_hi; }   /* KEYSRC */
@@ -470,7 +494,9 @@ NATIVE(ddsimpl, BltBatch, 4) { return DDERR_UNSUPPORTED; }
 NATIVE(ddsimpl, BltFast, 6) {
     ddsurf *d = S(a[0]), *s = S(a[3]); if (!d->px || !s->px) return DDERR_GENERIC;
     rc sr; if (!rect_of(s, a[4], &sr)) return DD_OK;
+    if (a[4]) fs_adjust_rect(s, &sr);
     rc dr = {(int)a[1], (int)a[2], (int)a[1] + sr.r - sr.l, (int)a[2] + sr.b - sr.t};
+    fs_adjust_rect(d, &dr);
     int key = (a[5] & 1) && s->has_srckey;
     blit(d, dr, s, sr, key, s->srckey_lo, s->srckey_hi < s->srckey_lo ? s->srckey_lo : s->srckey_hi, 0, 0);
     if (d->primary) touched(d);
@@ -552,7 +578,11 @@ NATIVE(ddsimpl, Lock, 5) {
     ddsurf *s = S(a[0]); uint8_t *ds = P(a[2]); if (!ds || !s->px) return DDERR_INVALIDPARAMS;
     fill_desc(s, ds, VER(a[0]) >= 3); ((uint32_t *)ds)[1] |= 0x800;   /* LPSURFACE */
     rc r; uint8_t *p = s->px;
-    if (a[1] && rect_of(s, a[1], &r)) p += r.t * s->pitch + r.l * (s->bpp / 8);
+    if (a[1] && rect_of(s, a[1], &r)) {
+        fs_adjust_rect(s, &r);
+        if (r.l < 0) r.l = 0; if (r.t < 0) r.t = 0;
+        p += r.t * s->pitch + r.l * (s->bpp / 8);
+    }
     ((uint32_t *)ds)[9] = A32(p);
     return DD_OK;
 }
