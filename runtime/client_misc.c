@@ -260,3 +260,12 @@ NATIVE(dwmapi, DwmExtendFrameIntoClientArea, 2) { return 0x80263001; }
 NATIVE(dwmapi, DwmDefWindowProc, 5) { if (a[4]) *(uint32_t *)P(a[4]) = 0; return 0; }
 NATIVE(dwmapi, DwmFlush, 0) { return 0; }
 NATIVE(dwmapi, DwmEnableMMCSS, 1) { return 0; }   /* games ask for it by name and call it unchecked */
+
+/* dplayx: DirectPlay (multiplayer/lobby). Games import these by ordinal (#1, #2, #4) on startup to check for a lobby.
+   Returning E_NOTIMPL (and nulling out-pointers) lets the game continue into single-player cleanly. */
+NATIVE_ORD(dplayx, DirectPlayCreate, 1, 3) { if (a[1]) *(uint32_t *)P(a[1]) = 0; return 0x80004001u; }
+NATIVE_ORD(dplayx, DirectPlayEnumerateA, 2, 2) { return 0x80004001u; }
+NATIVE_ORD(dplayx, DirectPlayEnumerateW, 3, 2) { return 0x80004001u; }
+NATIVE_ORD(dplayx, DirectPlayLobbyCreateA, 4, 5) { if (a[1]) *(uint32_t *)P(a[1]) = 0; return 0x80004001u; }
+NATIVE_ORD(dplayx, DirectPlayLobbyCreateW, 5, 5) { if (a[1]) *(uint32_t *)P(a[1]) = 0; return 0x80004001u; }
+NATIVE_ORD(dplayx, DirectPlayEnumerate, 9, 2) { return 0x80004001u; }

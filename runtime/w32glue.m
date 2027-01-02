@@ -775,7 +775,8 @@ CAMetalLayer *pe2_window_layer(uint32_t h) {
     return ly;
 }
 void pe2_window_size(uint32_t h, int *cw, int *ch) { *cw = 800; *ch = 600; if (h && w64_view(P(h))) w64_client_size(P(h), cw, ch); if (*cw <= 0) *cw = 800; if (*ch <= 0) *ch = 600; }
-void pe2_set_mode(uint32_t h, int mw, int mh) { (void)h; (void)mw; (void)mh; }
+void w64_set_mode(void *h, int mw, int mh);
+void pe2_set_mode(uint32_t h, int mw, int mh) { w64_set_mode(h ? P(h) : 0, mw, mh); }
 void pe2_pump_events(void) {}
 void pe2_autoclick_frame(uint64_t f) { (void)f; }
 int pe2_autoclick_pos(int32_t *x, int32_t *y) { (void)x; (void)y; return 0; }

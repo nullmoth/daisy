@@ -22,6 +22,7 @@
 #include <mach/mach_time.h>
 
 pe2_fn pe2_native_fn(const char *dll, const char *name);
+extern void pe2_set_mode(uint32_t h, int mw, int mh);
 uint32_t com_vtable(const char *iface, const char *const *methods, uint32_t n);
 void *com_new(uint32_t vtbl, uint32_t size);
 #ifdef PE2_GUI32
@@ -308,6 +309,7 @@ NATIVE(ddimpl, CreateSurface, 4) {
         for (int i = 1; i <= nb; i++) { ddsurf *b = surf_new(d, d->mw, d->mh, d->mbpp, (caps & ~(0x200u | 0x20u)) | 0x4); if (!b) return DDERR_OUTOFMEMORY; s->chain[i] = b; }
         if (nb) s->back = s->chain[1];
         for (int i = 1; i < nb; i++) s->chain[i]->back = s->chain[i + 1];
+        if (d->coop & 0x11) pe2_set_mode(d->hwnd, s->w, s->h);
         TR("primary %dx%d %d bpp, %d back buffer(s), %s\n", s->w, s->h, s->bpp, nb, d->coop & 0x11 ? "fullscreen" : "windowed");
     } else {
         int w = (fl & 4) ? (int)u[3] : d->mw, h = (fl & 2) ? (int)u[2] : d->mh;
@@ -354,14 +356,16 @@ NATIVE(ddimpl, GetMonitorFrequency, 2) { if (a[1]) *(uint32_t *)P(a[1]) = 60; re
 NATIVE(ddimpl, GetScanLine, 2) { if (a[1]) *(uint32_t *)P(a[1]) = 0; return DD_OK; }
 NATIVE(ddimpl, GetVerticalBlankStatus, 2) { static int t; if (a[1]) *(uint32_t *)P(a[1]) = (uint32_t)(t ^= 1); return DD_OK; }
 NATIVE(ddimpl, Initialize, 2) { return DD_OK; }
-NATIVE(ddimpl, RestoreDisplayMode, 1) { return DD_OK; }
+NATIVE(ddimpl, RestoreDisplayMode, 1) { dddev *d = IMPL(a[0]); if (d->hwnd) pe2_set_mode(d->hwnd, 0, 0); return DD_OK; }
 NATIVE(ddimpl, SetCooperativeLevel, 3) {
     dddev *d = IMPL(a[0]); d->hwnd = a[1]; d->coop = a[2];
     TR("cooperative level %#x on window %#x\n", a[2], a[1]); return DD_OK;
 }
 static uint32_t set_mode(dddev *d, int w, int h, int bpp) {
     if (!mode_ok(w, h, bpp)) { TR("display mode %dx%dx%d refused\n", w, h, bpp); return DDERR_INVALIDMODE; }
-    d->mw = w; d->mh = h; d->mbpp = bpp; d->mode_set = 1; TR("display mode %dx%d %d bpp\n", w, h, bpp); return DD_OK;
+    d->mw = w; d->mh = h; d->mbpp = bpp; d->mode_set = 1;
+    if (d->hwnd && (d->coop & 0x11)) pe2_set_mode(d->hwnd, w, h);
+    TR("display mode %dx%d %d bpp\n", w, h, bpp); return DD_OK;
 }
 NATIVE(ddimpl, SetDisplayMode1, 4) { return set_mode(IMPL(a[0]), (int)a[1], (int)a[2], (int)a[3]); }
 NATIVE(ddimpl, SetDisplayMode, 6) { return set_mode(IMPL(a[0]), (int)a[1], (int)a[2], (int)a[3]); }

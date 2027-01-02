@@ -375,6 +375,14 @@ class Rewriter:
         with push imm; pop reg / mov reg, imm, as MSVC writes for small bounds), else the table is read while its
         entries point into code. The entries keep their original values: the address map takes the jump to each case."""
         pe = self.pe; done = set()
+        reg_fam = {
+            X.X86_REG_EAX: 'a', X.X86_REG_AX: 'a', X.X86_REG_AL: 'a', X.X86_REG_AH: 'a',
+            X.X86_REG_EBX: 'b', X.X86_REG_BX: 'b', X.X86_REG_BL: 'b', X.X86_REG_BH: 'b',
+            X.X86_REG_ECX: 'c', X.X86_REG_CX: 'c', X.X86_REG_CL: 'c', X.X86_REG_CH: 'c',
+            X.X86_REG_EDX: 'd', X.X86_REG_DX: 'd', X.X86_REG_DL: 'd', X.X86_REG_DH: 'd',
+            X.X86_REG_ESI: 'si', X.X86_REG_SI: 'si', X.X86_REG_EDI: 'di', X.X86_REG_DI: 'di',
+            X.X86_REG_EBP: 'bp', X.X86_REG_BP: 'bp', X.X86_REG_ESP: 'sp', X.X86_REG_SP: 'sp',
+        }
         for _ in range(8):
             new = set(); order = sorted(self.insns); at = {r: k for k, r in enumerate(order)}
             for r in order:
@@ -384,21 +392,28 @@ class Rewriter:
                 if m.base or not m.index or m.scale != 4: continue
                 tab = (m.disp & 0xffffffff) - pe.base
                 if pe.off(tab) is None: continue
-                done.add(r); bound = None; consts = {}
+                done.add(r); bound = None; consts = {}; idx_fam = reg_fam.get(m.index)
                 back = [self.insns[order[j]] for j in range(max(0, at[r] - 10), at[r])]
                 for j, q in enumerate(back):   # forward through the window: the last constant a register was given
                     qo = q.operands
                     if q.mnemonic == 'mov' and len(qo) == 2 and qo[0].type == X.X86_OP_REG and qo[1].type == X.X86_OP_IMM:
                         consts[qo[0].reg] = qo[1].imm
+                        if idx_fam and reg_fam.get(qo[0].reg) == idx_fam: bound = None
                     elif q.mnemonic == 'pop' and qo and qo[0].type == X.X86_OP_REG and j and back[j - 1].mnemonic == 'push' \
                             and back[j - 1].operands[0].type == X.X86_OP_IMM:
                         consts[qo[0].reg] = back[j - 1].operands[0].imm
+                        if idx_fam and reg_fam.get(qo[0].reg) == idx_fam: bound = None
                     elif q.mnemonic == 'and' and len(qo) == 2 and qo[0].type == X.X86_OP_REG and qo[0].reg == m.index \
                             and qo[1].type == X.X86_OP_IMM and 0 <= qo[1].imm < 4096:
                         bound = qo[1].imm + 1   # memcpy's tail: jmp [eax*4 + t] after and eax, 3 (entry 0 overlaps code)
                     elif q.mnemonic == 'cmp' and len(qo) == 2 and qo[0].type == X.X86_OP_REG and qo[0].reg == m.index:
                         if qo[1].type == X.X86_OP_IMM: bound = qo[1].imm + 1
                         elif qo[1].type == X.X86_OP_REG and qo[1].reg in consts: bound = consts[qo[1].reg] + 1
+                    elif bound is not None and idx_fam and q.mnemonic not in ('neg', 'sub', 'dec') \
+                            and any(reg_fam.get(w) == idx_fam for w in q.regs_access()[1]):
+                        # a later write to the index register or its sub-register invalidates an earlier and/cmp bound
+                        # (e.g. AoE RoR's THIS_COD blitter: and ebx, 3; or bl, table[ecx]; or bl, [mem]; jmp [ebx*4 + tab])
+                        bound = None
                 step = -4 if any(q.mnemonic == 'neg' and len(q.operands) == 1 and q.operands[0].type == X.X86_OP_REG
                                  and q.operands[0].reg == m.index for q in back[-3:]) else 4
                 n = bound if bound and 0 < bound <= 4096 else 1024
