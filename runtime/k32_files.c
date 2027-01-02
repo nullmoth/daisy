@@ -181,10 +181,60 @@ NATIVE(kernel32, SetFilePointer, 4) {
     fobj *f = h_get(a[0], H_FILE); if (!f) { set_last_error(6); return 0xffffffff; }
     int64_t off = a[2] ? ((int64_t)*(int32_t *)P(a[2]) << 32) | a[1] : (int64_t)(int32_t)a[1];
     off_t r = lseek(f->fd, off, a[3] == 0 ? SEEK_SET : a[3] == 1 ? SEEK_CUR : SEEK_END);
-    if (r < 0) { host_errno_to_win(); return 0xffffffff; }
+    if (r < 0) { if (errno == EINVAL) set_last_error(131); else host_errno_to_win(); return 0xffffffff; }
     if (a[2]) *(uint32_t *)P(a[2]) = (uint32_t)(r >> 32);
     set_last_error(0);
     return (uint32_t)r;
+}
+/* 16-bit compatibility file I/O used by classic Windows games (e.g. Age of Empires data2 dat files) */
+NATIVE(kernel32, OpenFile, 3) {
+    const char *wp = P(a[0]); uint8_t *of = a[1] ? P(a[1]) : 0; uint32_t st = a[2];
+    if (of) { memset(of, 0, 136); of[0] = 136; of[1] = 1; if (wp) snprintf((char *)of + 8, 128, "%s", wp); }
+    if (!wp) { set_last_error(87); return 0xffffffff; }
+    if (st & 0x0200) {   /* OF_DELETE */
+        char *h = win2host(wp); int ok = h && unlink(h) == 0; free(h);
+        if (!ok) { host_errno_to_win(); if (of) *(uint16_t *)(of + 2) = (uint16_t)*teb32(TEB_LASTERR); return 0xffffffff; }
+        return 0;
+    }
+    uint32_t acc = (st & 0x1000) ? 0xc0000000u : (st & 3) == 1 ? 0x40000000u : (st & 3) == 2 ? 0xc0000000u : 0x80000000u;
+    uint32_t disp = (st & 0x1000) ? 2u : 3u;
+    uint32_t h = create_file(wp, acc, disp, 0);
+    if (h == 0xffffffffu) { if (of) *(uint16_t *)(of + 2) = (uint16_t)*teb32(TEB_LASTERR); return 0xffffffffu; }
+    if (st & 0x4000) {   /* OF_EXIST */
+        static pe2_fn ch; if (!ch) ch = pe2_native_fn("kernel32.dll", "CloseHandle");
+        if (ch) { uint32_t x = h; ch(&x); }
+        return 1;
+    }
+    return h;
+}
+NATIVE(kernel32, _lopen, 2) {
+    uint32_t acc = (a[1] & 3) == 1 ? 0x40000000u : (a[1] & 3) == 2 ? 0xc0000000u : 0x80000000u;
+    return create_file(P(a[0]), acc, 3, 0);
+}
+NATIVE(kernel32, _lcreat, 2) { return create_file(P(a[0]), 0xc0000000u, 2, 0); }
+NATIVE(kernel32, _llseek, 3) {
+    fobj *f = h_get(a[0], H_FILE); if (!f) { set_last_error(6); return 0xffffffff; }
+    off_t r = lseek(f->fd, (int32_t)a[1], a[2] == 0 ? SEEK_SET : a[2] == 1 ? SEEK_CUR : SEEK_END);
+    if (r < 0) { if (errno == EINVAL) set_last_error(131); else host_errno_to_win(); return 0xffffffff; }
+    set_last_error(0); return (uint32_t)r;
+}
+NATIVE(kernel32, _lread, 3) {
+    fobj *f = h_get(a[0], H_FILE); if (!f) { set_last_error(6); return 0xffffffff; }
+    int64_t n = rw_all(f->fd, P(a[1]), a[2], -1, 0);
+    if (n < 0) { host_errno_to_win(); return 0xffffffff; }
+    return (uint32_t)n;
+}
+NATIVE(kernel32, _hread, 3) { return n_kernel32__lread(a); }
+NATIVE(kernel32, _lwrite, 3) {
+    fobj *f = h_get(a[0], H_FILE); if (!f) { set_last_error(6); return 0xffffffff; }
+    int64_t n = rw_all(f->fd, P(a[1]), a[2], -1, 1);
+    if (n < 0) { host_errno_to_win(); return 0xffffffff; }
+    return (uint32_t)n;
+}
+NATIVE(kernel32, _hwrite, 3) { return n_kernel32__lwrite(a); }
+NATIVE(kernel32, _lclose, 1) {
+    static pe2_fn ch; if (!ch) ch = pe2_native_fn("kernel32.dll", "CloseHandle");
+    return (ch && ch(a)) ? 0 : 0xffffffffu;
 }
 NATIVE(kernel32, SetEndOfFile, 1) { fobj *f = h_get(a[0], H_FILE); if (!f) return 0; return ftruncate(f->fd, lseek(f->fd, 0, SEEK_CUR)) == 0; }
 NATIVE(kernel32, FlushFileBuffers, 1) { fobj *f = h_get(a[0], H_FILE); if (f) fsync(f->fd); return 1; }

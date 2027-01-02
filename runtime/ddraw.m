@@ -435,13 +435,16 @@ static void blit(ddsurf *d, rc dr, ddsurf *s, rc sr, int key, uint32_t klo, uint
     int dw = dr.r - dr.l, dh = dr.b - dr.t, sw = sr.r - sr.l, sh = sr.b - sr.t;
     if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) return;
     int same = d->bpp == s->bpp && (d->bpp == 8 || (d->rmask == s->rmask && d->gmask == s->gmask && d->bmask == s->bmask));
-    for (int y = 0; y < dh; y++) {
+    int y0 = (d == s && dr.t > sr.t) ? dh - 1 : 0, y1 = (d == s && dr.t > sr.t) ? -1 : dh, yd = (d == s && dr.t > sr.t) ? -1 : 1;
+    int xrev = (d == s && dr.t == sr.t && dr.l > sr.l);
+    for (int y = y0; y != y1; y += yd) {
         int ty = dr.t + y; if (ty < 0 || ty >= d->h) continue;
         int sy = sr.t + (my ? (dh - 1 - y) : y) * sh / dh; if (sy < 0 || sy >= s->h) continue;
         if (same && !key && !mx && dw == sw && dr.l >= 0 && dr.r <= d->w && sr.l >= 0 && sr.r <= s->w) {
             int bp = d->bpp / 8; memmove(d->px + ty * d->pitch + dr.l * bp, s->px + sy * s->pitch + sr.l * bp, (size_t)(dw * bp)); continue;
         }
-        for (int x = 0; x < dw; x++) {
+        for (int xi = 0; xi < dw; xi++) {
+            int x = xrev ? (dw - 1 - xi) : xi;
             int tx = dr.l + x; if (tx < 0 || tx >= d->w) continue;
             int sx = sr.l + (mx ? (dw - 1 - x) : x) * sw / dw; if (sx < 0 || sx >= s->w) continue;
             uint32_t v = get_px(s, sx, sy);

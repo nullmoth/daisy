@@ -118,7 +118,7 @@ NATIVE(kernel32, SetFilePointerEx, 5) {
     int fd = file_fd(a[0]); if (fd < 0) { set_last_error(6); return 0; }
     int64_t off = (int64_t)(a[1] | (uint64_t)a[2] << 32);
     off_t r = lseek(fd, off, a[4] == 0 ? SEEK_SET : a[4] == 1 ? SEEK_CUR : SEEK_END);
-    if (r < 0) { host_errno_to_win(); return 0; }
+    if (r < 0) { if (errno == EINVAL) set_last_error(131); else host_errno_to_win(); return 0; }
     if (a[3]) { int64_t v = r; memcpy(P(a[3]), &v, 8); }
     return 1;
 }
